@@ -8,9 +8,9 @@ dependencies = [
     "requests>=2.32.3,<3.0.0",
     "supabase>=2.27.0,<3.0.0",
     "python-dotenv>=1.0.1,<2.0.0",
-    "numpy>=2.4.1,<3.0.0",
-    "pandas>=3.0.0,<4.0.0",
-    "scikit-learn>=1.9.1",
+    "numpy==2.5.2",  # matches SmartScore's lock, the versions the artifact runs on
+    "pandas==3.0.5",
+    "scikit-learn==1.9.1",  # the artifact was pickled with 1.9.1; bump only with a retrain
     "joblib",
     "boto3>=1.40.6,<2.0.0",
     "aws-lambda-powertools>=3.0.0,<4.0.0",
