@@ -1,2 +1,74 @@
 # SmartScoreML
-Perform the machine learning work for SmartScore
+
+The ML side of [SmartScore](https://github.com/nathan-probert/SmartScore): the
+nightly feature ledger, the daily ML picks that fill `stat` on the site's
+`Picks-{ENV}` table, model training, and the tooling that built the historical
+store.
+
+This repo replaced its 2025 contents (a Torch/ONNX Lambda that never went live)
+in Dec 2026, when the ML code moved here out of SmartScore. History for files
+under `ml/` before that move lives in SmartScore (`smartscore/scripts/backtrack/`).
+
+## How it connects
+
+SmartScore's AWS pipeline writes `Player-Snapshots`, `Picks` and the other
+site tables in Supabase. This repo reads them, and writes `stat` on `Picks`,
+`ML-Daily-Features-prod`, `Historic-Picks`, and the ledger + model artifact in
+Supabase Storage. The two repos share no code; the Supabase schema is the
+contract, and its migrations stay in SmartScore.
+
+| Trigger | Runs |
+| --- | --- |
+| Nightly cron (09:30 UTC) | `ml/backfill_missing_days.py`, `ml/publish_daily_features.py` |
+| Per game: SmartScore's `MLPicksKick` Lambda sends `repository_dispatch` `ml-picks-game` | `ml/run_daily_picks.py` |
+| Manual `workflow_dispatch` | Either, for a chosen date |
+
+See [`ml/README.md`](ml/README.md) for which files are live and which are
+offline tools, and [`docs/ml-picks-runbook.md`](docs/ml-picks-runbook.md) for
+operations.
+
+## Development
+
+```bash
+make install   # uv sync --all-groups
+make test      # pytest ml/tests
+make lint      # ruff via pre-commit
+```
+
+The nightly job adds `lightgbm` with `uv run --with lightgbm==4.7.0`.
+
+## Data
+
+Everything lives in the SmartScore Supabase project, in the private
+`ml-artifacts` bucket (`ML_STORAGE_BUCKET`) and in Postgres:
+
+| What | Where |
+| --- | --- |
+| ML ledger, one gzipped SQLite file per season | Storage `ml/ledger/` |
+| Model artifact | Storage, dated prefix (see the runbook) |
+| Raw NHL store, one gzipped SQL dump per season (about 150 MB total) | Storage `nhl/dumps/`, pulled by `make backtrack-load` |
+| Daily snapshots incl. projected lineups (`lineup_unit`, `lineup_position_group`, `pp_unit`, `lineup_status`) | Postgres `Player-Snapshots-prod`, written by SmartScore's pipeline |
+
+## Cutover
+
+SmartScore keeps running its own copy of this workflow until the switch, and
+stays as the fallback afterwards. The two must never both act (they share
+the ledger and the Picks `stat` column), so both copies check a repository
+variable, `ML_PICKS_ACTIVE`: this repo acts on the cron and kicks only when
+it is `true`, SmartScore unless it is `false`. SmartScore's `MLPicksKick`
+sends every kick to both repos. Manual runs are never gated.
+
+1. Upload the dumps once from a SmartScore checkout that still has
+   `data/dumps/`: `cp -r ../SmartScore/data/dumps data/ && make dumps-push`
+   (needs `SUPABASE_URL` + `SUPABASE_SERVICE_ROLE_KEY` in `.env`).
+2. Add the repo secrets the workflow reads: `SUPABASE_URL`,
+   `SUPABASE_SERVICE_ROLE_KEY`, `SUPABASE_API_KEY` and `ML_STORAGE_BUCKET`.
+3. Merge this repo's PR. With `ML_PICKS_ACTIVE` unset nothing runs on its own.
+4. Give SmartScore's dispatch token (`MLPICKS_DISPATCH_TOKEN`) access to
+   this repo too (Actions and Contents read & write), and merge SmartScore's
+   switch PR so the kick goes to both repos.
+5. Run this workflow once by hand with `dry: true` and check the job summary.
+6. Switch: set `ML_PICKS_ACTIVE=false` in SmartScore and `true` here. To roll
+   back, flip them the other way. No deploy either way.
+7. After a week or so of clean runs, delete `ml/`, `ml-picks.yml`,
+   `data/dumps/` and the backtrack Makefile targets from SmartScore.

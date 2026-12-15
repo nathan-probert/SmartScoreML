@@ -1,34 +1,38 @@
-[tool.poetry]
-name = "SmartScore_ml"
-version = "0.0.1"
-description = ""
-authors = ["Nathan Probert <nathanprobert@rogers.com>"]
+[project]
+name = "smartscore-ml"
+version = "0.1.0"
+description = "SmartScore ML: nightly feature ledger, daily ML picks, model training and the historical store tooling"
 readme = "README.md"
+requires-python = ">=3.12, <3.13"
+dependencies = [
+    "requests>=2.32.3,<3.0.0",
+    "supabase>=2.27.0,<3.0.0",
+    "python-dotenv>=1.0.1,<2.0.0",
+    "numpy>=2.4.1,<3.0.0",
+    "pandas>=3.0.0,<4.0.0",
+    "scikit-learn>=1.9.1",
+    "joblib",
+    "boto3>=1.40.6,<2.0.0",
+    "aws-lambda-powertools>=3.0.0,<4.0.0",
+    "pytz>=2024.2",
+    "unidecode>=1.3.8,<2.0.0",
+]
 
-[tool.poetry.dependencies]
-python = ">=3.12.0, <3.13.0"
-smartscore-info-client = {git = "https://github.com/nathan-probert/smartscore-info-client.git", rev = "v1.1.5"}
-boto3 = "^1.36.2"
-aws-lambda-powertools = "^3.4.1"
-onnxruntime = "^1.21.0"
-scikit-learn = "^1.6.1"
-pandas = "^2.2.3"
+[dependency-groups]
+dev = [
+    "pre-commit>=4.0.1,<5.0.0",
+    "ruff>=0.5.5,<1.0.0",
+    "pytest>=8.2.2,<9.0.0",
+]
 
-[tool.poetry.group.dev.dependencies]
-pre-commit = "^4.0.1"
-ruff = "^0.5.5"
-pytest = "^8.2.2"
-torch = "^2.5.1"
-onnx = "^1.17.0"
-
-[tool.poetry.requires-plugins]
-poetry-plugin-export = ">=1.9"
+[tool.uv]
+package = false
 
 [tool.ruff]
 exclude = ["**/__pycache__/*", "**/*.pyc", "output/*"]
 indent-width = 4
 target-version = "py312"
-src = ["smartscore", "tests"]
+src = ["ml"]
 line-length = 120
 
 [tool.ruff.lint]
@@ -42,11 +46,37 @@ select = [
 ]
 
 [tool.ruff.lint.per-file-ignores]
-"tests/*" = [
+"ml/ml_history_store.py" = [
+  # S608 audit is satisfied by construction: every identifier in the f-string
+  # SQL is a module constant (TABLE_MAP names, the migrations' column lists,
+  # PRIMARY_KEYS) and every value is a bound parameter - no user-supplied
+  # string ever reaches a statement.
+  "S608",
+]
+"ml/ml_ledger.py" = [
+  # Same by-construction audit as ml_history_store.py: table names come from
+  # TABLE_MAP, season file paths from the split; values are bound parameters.
+  "S608",
+]
+"ml/publish_daily_features.py" = [
+  # Same by-construction audit: the one f-string SELECT names a module
+  # constant table from TABLE_MAP; the read is parameter-free.
+  "S608",
+]
+"ml/tests/*" = [
   "D",
   "S",
   "PLR2004",
   "ARG001",
+  "S101",
+  "S105",
+]
+"ml/*" = [
+  "PLR0913", # Too many arguments in function definition
+  "PLR0912", # Too many branches
+  "PLR0915", # Too many statements
+  "PLR2004", # Magic value
+  "E741",    # Ambiguous variable name
 ]
 
 [tool.ruff.lint.pylint]
@@ -59,9 +89,5 @@ skip-magic-trailing-comma = false
 line-ending = "auto"
 
 [tool.pytest.ini_options]
-pythonpath = ["smartscore_ml"]
-testpaths = ["tests/unit"]
-
-[build-system]
-requires = ["poetry-core"]
-build-backend = "poetry.core.masonry.api"
+pythonpath = ["ml"]
+testpaths = ["ml/tests"]
