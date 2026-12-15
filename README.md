@@ -37,17 +37,32 @@ make lint      # ruff via pre-commit
 
 The nightly job adds `lightgbm` with `uv run --with lightgbm==4.7.0`.
 
+## Data
+
+Everything lives in the SmartScore Supabase project, in the private
+`ml-artifacts` bucket (`ML_STORAGE_BUCKET`) and in Postgres:
+
+| What | Where |
+| --- | --- |
+| ML ledger, one gzipped SQLite file per season | Storage `ml/ledger/` |
+| Model artifact | Storage, dated prefix (see the runbook) |
+| Raw NHL store, one gzipped SQL dump per season (about 150 MB total) | Storage `nhl/dumps/`, pulled by `make backtrack-load` |
+| Daily snapshots incl. projected lineups (`lineup_unit`, `lineup_position_group`, `pp_unit`, `lineup_status`) | Postgres `Player-Snapshots-prod`, written by SmartScore's pipeline |
+
 ## Cutover
 
 The workflow lands with its `schedule` and `repository_dispatch` triggers
 commented out so it can't double-run alongside SmartScore's copy. To switch over:
 
-1. Add the repo secrets the workflow reads: `SUPABASE_URL`,
+1. Upload the dumps once from a SmartScore checkout that still has
+   `data/dumps/`: `cp -r ../SmartScore/data/dumps data/ && make dumps-push`
+   (needs `SUPABASE_URL` + `SUPABASE_SERVICE_ROLE_KEY` in `.env`).
+2. Add the repo secrets the workflow reads: `SUPABASE_URL`,
    `SUPABASE_SERVICE_ROLE_KEY`, `SUPABASE_API_KEY` and `ML_STORAGE_BUCKET`.
-2. Run the workflow once by hand with `dry: true` and check the job summary.
-3. Create a fine-grained token with Actions: write on this repo, and store it
+3. Run the workflow once by hand with `dry: true` and check the job summary.
+4. Create a fine-grained token with Actions: write on this repo, and store it
    as SmartScore's `MLPICKS_DISPATCH_TOKEN`. Set `GITHUB_REPO=SmartScoreML`
    on the `MLPicksKick` Lambda in SmartScore's template.
-4. In one go: uncomment both triggers here, and delete `ml/`,
-   `.github/workflows/ml-picks.yml` and the backtrack Makefile targets from
-   SmartScore.
+5. In one go: uncomment both triggers here, and delete `ml/`,
+   `.github/workflows/ml-picks.yml`, `data/dumps/` and the backtrack Makefile
+   targets from SmartScore.

@@ -3,14 +3,16 @@
 
 WHY A DUMP RATHER THAN THE DATABASE
 -----------------------------------
-``raw_nhl.sqlite`` is the working copy and is gitignored. What is committed is
-``data/dumps/<season>.sql.gz`` - the same data as gzipped SQL text. Three reasons:
+``raw_nhl.sqlite`` is the working copy and is gitignored. What is kept is
+``<season>.sql.gz`` - the same data as gzipped SQL text - in Supabase Storage
+(``$ML_STORAGE_BUCKET/nhl/dumps/``, next to the ML ledger), with a local copy in
+``data/dumps/``. They are the source for rebuilding the raw store or deriving a
+new stat without re-crawling the NHL API. They lived in git until Dec 2026
+(SmartScore ``data/dumps/``). Three reasons for a dump:
 
 * **Size.** The 32.6 MB database gzips to 4.1 MB; a text dump gzips to 1.7 MB.
-* **Reviewable.** A dump is ``INSERT`` statements, so a bad change to the
-  reconstruction shows up as a readable diff in the PR instead of an opaque blob
-  swap. That is the whole point of keeping the raw layer versioned - it is the
-  audit trail for every rate computed from it.
+* **Inspectable.** A dump is ``INSERT`` statements, so two versions of a season
+  can be diffed as text - the audit trail for every rate computed from it.
 * **Portable.** ``sqlite3 db < dump.sql`` rebuilds it anywhere, with no SQLite
   version skew and no schema-migration step.
 
@@ -19,13 +21,16 @@ rewriting a multi-megabyte blob, which keeps the history small.
 
 Usage::
 
-    uv run python ml/dump_store.py --export
-    uv run python ml/dump_store.py --load
+    uv run python ml/dump_store.py --pull     # Storage -> data/dumps/
+    uv run python ml/dump_store.py --load     # data/dumps/ -> raw_nhl.sqlite
+    uv run python ml/dump_store.py --export   # raw_nhl.sqlite -> data/dumps/
+    uv run python ml/dump_store.py --push     # data/dumps/ -> Storage (changed files only)
     uv run python ml/dump_store.py --list
 """
 
 import argparse
 import gzip
+import os
 import sqlite3
 import sys
 from pathlib import Path
@@ -33,6 +38,10 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parents[1]
 DB_PATH = REPO_ROOT / "data" / "raw_nhl.sqlite"
 DUMP_DIR = REPO_ROOT / "data" / "dumps"
+
+# Remote home of the dumps: the same private bucket as the ML ledger.
+DUMP_BUCKET = os.environ.get("ML_STORAGE_BUCKET", "ml-artifacts")
+DUMP_PREFIX = os.environ.get("NHL_DUMP_PREFIX", "nhl/dumps").strip("/")
 
 # Tables committed to the dump: the parsed staging rows and the raw payloads
 # they are parsed from. Deliberately NOT derived_features, derived_team_stats,
@@ -176,7 +185,7 @@ def load(db_path=DB_PATH, dump_dir=DUMP_DIR, clear=True):
     dump_paths = sorted(Path(dump_dir).glob("*.sql.gz"))
 
     if not dump_paths:
-        print(f"no dumps in {dump_dir}; nothing to load")
+        print(f"no dumps in {dump_dir}; nothing to load (fetch them first: dump_store.py --pull)")
         return 0
 
     conn = local_store.connect(Path(db_path))
@@ -224,12 +233,60 @@ def list_dumps(dump_dir=DUMP_DIR):
     print(f"  {'total':<24} {total:6.1f} MB")
 
 
+def _storage():
+    from ml_config import SUPABASE_ADMIN_CLIENT  # noqa: PLC0415 - only the Storage commands need a client
+
+    return SUPABASE_ADMIN_CLIENT.storage.from_(DUMP_BUCKET)
+
+
+def remote_dumps(storage=None):
+    """{file name: byte size} for every dump in the bucket."""
+    storage = storage or _storage()
+    return {
+        entry["name"]: (entry.get("metadata") or {}).get("size") or 0
+        for entry in storage.list(DUMP_PREFIX)
+        if str(entry.get("name", "")).endswith(".sql.gz")
+    }
+
+
+def push(dump_dir=DUMP_DIR, storage=None):
+    """Upload local dumps whose size differs from the stored copy. Returns {name: status}."""
+    storage = storage or _storage()
+    remote = remote_dumps(storage)
+    out = {}
+    for path in sorted(Path(dump_dir).glob("*.sql.gz")):
+        payload = path.read_bytes()
+        if remote.get(path.name) == len(payload):
+            out[path.name] = "unchanged"
+            continue
+        storage.upload(f"{DUMP_PREFIX}/{path.name}", payload, {"upsert": "true", "content-type": "application/gzip"})
+        out[path.name] = "uploaded"
+        print(f"  {path.name}: uploaded {len(payload) / 1e6:.1f} MB", flush=True)
+    return out
+
+
+def pull(dump_dir=DUMP_DIR, storage=None):
+    """Download every stored dump into dump_dir. Returns the file names written."""
+    storage = storage or _storage()
+    names = sorted(remote_dumps(storage))
+    if not names:
+        raise RuntimeError(f"no dumps under {DUMP_BUCKET}/{DUMP_PREFIX}/ - push them first: dump_store.py --push")
+    Path(dump_dir).mkdir(parents=True, exist_ok=True)
+    for name in names:
+        payload = storage.download(f"{DUMP_PREFIX}/{name}")
+        (Path(dump_dir) / name).write_bytes(payload)
+        print(f"  {name}: {len(payload) / 1e6:.1f} MB", flush=True)
+    return names
+
+
 def main():
     parser = argparse.ArgumentParser(description="Export/import the raw store as gzipped SQL dumps.")
     parser.add_argument("--export", action="store_true", help="Write a dump per season.")
     parser.add_argument("--season", help="Export only this season.")
     parser.add_argument("--load", action="store_true", help="Rebuild the database from dumps.")
     parser.add_argument("--list", action="store_true", help="List existing dumps.")
+    parser.add_argument("--pull", action="store_true", help="Download the dumps from Supabase Storage.")
+    parser.add_argument("--push", action="store_true", help="Upload changed dumps to Supabase Storage.")
     parser.add_argument("--db", default=str(DB_PATH))
     parser.add_argument("--dumps", default=str(DUMP_DIR))
     args = parser.parse_args()
@@ -238,6 +295,14 @@ def main():
 
     if args.list:
         list_dumps(args.dumps)
+        return 0
+
+    if args.pull:
+        pull(args.dumps)
+        return 0
+
+    if args.push:
+        push(args.dumps)
         return 0
 
     if args.export:

@@ -1,4 +1,6 @@
-"""dump_store._literal: SQL literal rendering, including quote escaping."""
+"""dump_store: SQL literal rendering and the Storage push/pull."""
+
+import pytest
 
 import dump_store
 import local_store
@@ -48,3 +50,50 @@ def test_every_dump_table_exists_and_carries_a_season_column(tmp_path):
     for table in dump_store._DERIVED_TABLES:
         assert table not in dump_store._ALL_TABLES
     conn.close()
+
+
+class _FakeBucket:
+    """The slice of the Supabase Storage bucket API that push/pull touch."""
+
+    def __init__(self, files=None):
+        self.files = dict(files or {})
+
+    def list(self, prefix):
+        return [
+            {"name": key.rsplit("/", 1)[1], "metadata": {"size": len(data)}}
+            for key, data in self.files.items()
+            if key.startswith(prefix + "/")
+        ]
+
+    def upload(self, key, payload, _options):
+        self.files[key] = payload
+
+    def download(self, key):
+        return self.files[key]
+
+
+def test_push_uploads_only_changed_dumps(tmp_path):
+    (tmp_path / "20232024.sql.gz").write_bytes(b"same")
+    (tmp_path / "20242025.sql.gz").write_bytes(b"changed!")
+    bucket = _FakeBucket(
+        {f"{dump_store.DUMP_PREFIX}/20232024.sql.gz": b"same", f"{dump_store.DUMP_PREFIX}/20242025.sql.gz": b"old"}
+    )
+
+    result = dump_store.push(tmp_path, storage=bucket)
+
+    assert result == {"20232024.sql.gz": "unchanged", "20242025.sql.gz": "uploaded"}
+    assert bucket.files[f"{dump_store.DUMP_PREFIX}/20242025.sql.gz"] == b"changed!"
+
+
+def test_pull_writes_every_stored_dump(tmp_path):
+    bucket = _FakeBucket({f"{dump_store.DUMP_PREFIX}/20252026.sql.gz": b"payload"})
+
+    names = dump_store.pull(tmp_path / "dumps", storage=bucket)
+
+    assert names == ["20252026.sql.gz"]
+    assert (tmp_path / "dumps" / "20252026.sql.gz").read_bytes() == b"payload"
+
+
+def test_pull_with_an_empty_bucket_fails_loudly(tmp_path):
+    with pytest.raises(RuntimeError, match="push them first"):
+        dump_store.pull(tmp_path, storage=_FakeBucket())

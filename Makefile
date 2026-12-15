@@ -9,24 +9,31 @@ test:
 
 # Backtrack: reconstructing season-to-date stats from NHL game logs.
 #
-# The raw store is the source of truth. It is not committed - data/dumps/*.sql.gz
-# is (1.9 MB per season, reviewable as a diff) - so `backtrack-load` rebuilds the
-# working database from those dumps. A fresh clone therefore needs no crawl to
-# query the data.
+# The raw store is the source of truth. It is not committed: one gzipped SQL dump
+# per season (~12 MB each) lives in Supabase Storage at
+# $ML_STORAGE_BUCKET/nhl/dumps/, and `backtrack-load` pulls them into data/dumps/
+# and rebuilds the working database. A fresh clone therefore needs no crawl to
+# query the data or derive a new stat.
 #
-#   make backtrack-load              rebuild data/raw_nhl.sqlite from the dumps
+#   make backtrack-load              pull the dumps, rebuild data/raw_nhl.sqlite
 #   make backtrack-crawl SEASON=...  fetch a season from the NHL API
 #   make backtrack-store SEASON=...  load the HTTP cache into the raw store
 #   make backtrack-derive SEASON=... recompute the derived features
 #   make backtrack-publish SEASON=... ENV=...  publish player and team rows
 #   make backtrack-validate ENV=...  compare the local store against the archive
-#   make backtrack-export            write the gzipped dumps that get committed
+#   make backtrack-export            write the gzipped dumps to data/dumps/
+#   make dumps-push                  upload changed dumps to Storage
 #   make backtrack-stats             summarise what the raw store holds
 BACKTRACK := ml
 
 backtrack-load:
-	@echo "Rebuilding the raw store from data/dumps/"
+	@echo "Fetching the dumps from Supabase Storage and rebuilding the raw store"
+	@uv run python $(BACKTRACK)/dump_store.py --pull
 	@uv run python $(BACKTRACK)/dump_store.py --load
+
+dumps-push:
+	@echo "Uploading changed dumps in data/dumps/ to Supabase Storage"
+	@uv run python $(BACKTRACK)/dump_store.py --push
 
 backtrack-crawl:
 	@echo "Crawling $(SEASON) from the NHL API (slow: ~15 min per season)"
@@ -45,7 +52,7 @@ backtrack-validate:
 	@ENV=$(ENV) uv run python $(BACKTRACK)/validate.py $(if $(ENV),--env $(ENV),) $(if $(SEASON),--season $(SEASON),)
 
 backtrack-export:
-	@echo "Writing gzipped dumps to data/dumps/ (these are what gets committed)"
+	@echo "Writing gzipped dumps to data/dumps/ (then make dumps-push)"
 	@uv run python $(BACKTRACK)/dump_store.py --export
 
 backtrack-stats:
