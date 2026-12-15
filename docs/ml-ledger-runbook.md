@@ -102,10 +102,10 @@ no longer breaks a slate day. On a healthy day the gate skips in seconds.
 ## Known follow-ups (non-blocking)
 
 - The offline top-up tools (`publish_shot_cols.py`, `topup_raw_game_cols.py`,
-  `reconstruct.py`) still name the Supabase tables in their write paths -
-  they were the one-shot builders of the pre-cutover copies. Post-DROP they
-  fail if run; the ledger is maintained by the nightly backfill now.
-  Rebuilding them against the working SQLite/ledger is future work.
+  `reconstruct.py`, `local_store.py --publish*`) were the one-shot builders
+  of the pre-cutover Supabase copies. They were removed in Dec 2026; the
+  ledger is maintained by the nightly backfill. Rebuilding the ledger from
+  the raw store (dumps) would need a new tool that writes the SQLite ledger.
 - The daily kicks' parity with the fallback path was validated live
   (2026-11-21 dry dispatch: full features-path run, 3 picks assembled).
 

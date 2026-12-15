@@ -14,10 +14,13 @@ through Supabase.
 | `ml_ledger.py`, `ml_history_store.py`, `model.py`, `lineup_project.py`, `nhl_client.py`, `team_map.py` | Imported by the three above |
 | `train_export.py` | Owner-run training and artifact upload |
 
-Everything else (`local_store.py`, `reconstruct.py`, `dump_store.py`,
-`validate.py`, `publish_shot_cols.py`, `topup_raw_game_cols.py`,
-`run_background.py`, ...) is offline tooling. Several of these still name the backtrack tables dropped in the Nov 2026
-cutover (#159).
+Everything else (`local_store.py`, `dump_store.py`, `refresh_store.py`,
+`validate.py`, `lineup_reconstruct.py`, ...) is offline tooling for the raw
+NHL store that training reads. The tools that published into the Supabase
+backtrack tables dropped in the Nov 2026 cutover (`reconstruct.py`,
+`publish_shot_cols.py`, `topup_raw_game_cols.py`, `run_background.py`,
+`deleted_env_tables.py` and `local_store.py --publish*`) were removed in
+Dec 2026.
 
 The raw NHL store's per-season dumps live in Supabase Storage
 (`$ML_STORAGE_BUCKET/nhl/dumps/`, beside the ledger). `make backtrack-load`

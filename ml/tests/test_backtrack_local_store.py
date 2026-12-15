@@ -1,4 +1,4 @@
-"""local_store window SQL: strictly-before gpg/five_gpg/ppg, team otga/otshga, publish names."""
+"""local_store window SQL: strictly-before gpg/five_gpg/ppg, team otga/otshga."""
 
 import json
 from types import SimpleNamespace
@@ -6,7 +6,6 @@ from types import SimpleNamespace
 import pytest
 
 import local_store
-import publish_shot_cols
 
 
 def _insert(  # noqa: PLR0913, PLR0917 - helper mirrors the table's shape; every extra has a default
@@ -409,78 +408,6 @@ class _FakeDone:
         return SimpleNamespace(data=None)
 
 
-def test_publish_prefers_archive_names_over_boxscore_initials(tmp_path, monkeypatch):
-    conn = local_store.connect(tmp_path / "raw.sqlite")
-    _insert(conn, 201, 8001, "2023-10-10", 1, team="BOS", tgf=3, name="B. Burns", opponent="TOR")
-    _insert(conn, 202, 8001, "2023-10-10", 0, team="BOS", tgf=3, name="J. Doe", opponent="TOR")
-    local_store.compute_derived(conn, "20232024")
-    # Feed rows seeded the way build/--feeds would leave them: one player in
-    # tims group 2, and TOR's starter Samsonov (Confirmed) on the fixture's
-    # date. BOS has no goalie entry. The goalie feed no longer reaches the
-    # player payload - goalie as-of-date stats have their own table
-    # (Goalie-Snapshots-backtrack, see publish_goalies) - so these rows only
-    # guard that publish reads tims from the feed tables and nothing else.
-    conn.execute(
-        "INSERT INTO tims_daily (season, game_date, player_id, group_id, scored)"
-        " VALUES ('20232024', '2023-10-10', 201, 2, 1)"
-    )
-    conn.execute(
-        "INSERT INTO goalies_daily (season, game_date, team_abbrev, goalie_name, status)"
-        " VALUES ('20232024', '2023-10-10', 'TOR', 'Ilya Samsonov', 'Confirmed')"
-    )
-    conn.commit()
-    conn.close()
-
-    # A NULL name row first: it must not shadow the real one for the same player.
-    client = _FakeArchiveClient(
-        [
-            {"player_id": 201, "name": None},
-            {"player_id": 201, "name": "Brent Burns"},
-        ]
-    )
-    monkeypatch.setattr(local_store, "config", lambda: ("prod", client))
-
-    # The session-wide supabase mock (tests/unit/conftest.py) makes the
-    # shot-columns migration probe read as "landed", which would send
-    # attach_shot_columns into shot_features() against the canonical
-    # data/raw_nhl.sqlite - an untracked 2.5 GB store this test does not build
-    # and must not require (it makes its own tmp_path store). Seed the probe
-    # cache the way a not-yet-migrated table looks, so attach takes its
-    # documented probe-gated no-op path; the 16 shot/TOI columns have their
-    # own coverage in test_shot_columns.py.
-    publish_shot_cols._PROBE["Player-Snapshots-backtrack-prod"] = False
-
-    written = local_store.publish("20232024", db_path=tmp_path / "raw.sqlite")
-
-    assert written == 2
-    # Names were read from the archive table and rows written to the backtrack one.
-    # (prod: Player-Snapshots-backtrack-dev was deleted on 2026-10-24; the guard
-    # in deleted_env_tables.py must not fire here.)
-    assert set(client.table_names) == {"Player-Snapshots-prod", "Player-Snapshots-backtrack-prod"}
-    names = {r["player_id"]: r["name"] for r in client.upserted}
-    # The archive's full spelling wins where it exists...
-    assert names[201] == "Brent Burns"
-    # ...and a player the archive never saw keeps the box-score fallback.
-    assert names[202] == "J. Doe"
-    assert {r["team_name"] for r in client.upserted} == {local_store.to_place("BOS")}
-    # ppg rides every payload row - a column the target table must declare first
-    # (20261009_add_ppg_player_snapshots_backtrack.sql), or the batch would fail.
-    assert all("ppg" in r for r in client.upserted)
-    # hgpg/hppg likewise (20261008 declares them). The fixture has no prior
-    # seasons, so the values are NULL - the payload must still carry the keys.
-    assert all("hgpg" in r and "hppg" in r for r in client.upserted)
-    # tims from the history map; lineup columns present (NULL without shifts).
-    tims = {r["player_id"]: r["tims"] for r in client.upserted}
-    assert tims == {201: 2, 202: 0}
-    assert all("lineup_unit" in r and "pp_unit" in r and "lineup_status" in r for r in client.upserted)
-    # Training label from the fixture's goals column: 201 scored, 202 did not.
-    assert {r["player_id"]: r["scored"] for r in client.upserted} == {201: 1, 202: 0}
-    # No opp_goalie_* keys: the block moved to Goalie-Snapshots-backtrack, and
-    # the payload must never name a column the table stopped declaring
-    # (PostgREST would reject the whole batch).
-    assert not any(k.startswith("opp_goalie_") for r in client.upserted for k in r)
-
-
 def _shift(player_id, team_id, start, end, period=1):
     """One synthetic shiftchart record; times are M:SS game-clock marks."""
     return {
@@ -870,94 +797,3 @@ def test_match_goalie_resolves_full_name_to_box_initial():
     assert local_store._match_goalie("", candidates) is None  # noqa: SLF001
     # Ambiguity: two candidates, refuse rather than guess.
     assert local_store._match_goalie("Jonas Johansson", [(100, "J. Johansson"), (102, "J. Johansson")]) is None  # noqa: SLF001
-
-
-def test_publish_goalies_ships_team_scoped_stats_and_full_names(tmp_path, monkeypatch):
-    """Goalie rows are their own grain: as-of-date stats, debut NULLs, feed full names."""
-    conn = local_store.connect(tmp_path / "raw.sqlite")
-    # Samsonov: two prior TOR appearances, then the game the feed covers.
-    # Doe: a club debut the same night, with no feed row of his own.
-    _insert_goalie(conn, 9001, 90010, "2023-10-08", 2, 25, "60:00", "W", "TOR", name="I. Samsonov")
-    _insert_goalie(conn, 9001, 90011, "2023-10-10", 1, 30, "60:00", "L", "TOR", name="I. Samsonov")
-    _insert_goalie(conn, 9001, 90012, "2023-10-12", 3, 20, "60:00", "L", "TOR", name="I. Samsonov")
-    _insert_goalie(conn, 9002, 90020, "2023-10-12", 1, 20, "60:00", "L", "TOR", name="J. Doe")
-    local_store.compute_goalie_features(conn, "20232024")
-    conn.execute(
-        "INSERT INTO goalies_daily (season, game_date, team_abbrev, goalie_name, status)"
-        " VALUES ('20232024', '2023-10-12', 'TOR', 'Ilya Samsonov', 'Confirmed')"
-    )
-    conn.commit()
-    conn.close()
-
-    client = _FakeArchiveClient([])
-    monkeypatch.setattr(local_store, "config", lambda: ("prod", client))
-
-    written = local_store.publish_goalies("20232024", db_path=tmp_path / "raw.sqlite")
-
-    assert written == 4
-    # Goalie rows go to the goalie table and nowhere else. ENV=dev now fails
-    # the guard (Goalie-Snapshots-backtrack-dev was deleted 2026-10-24), so the
-    # publish is exercised against prod.
-    assert client.table_names == ["Goalie-Snapshots-backtrack-prod"]
-    assert all(k["on_conflict"] == "season,player_id,date" for k in client.upsert_kwargs)
-    rows = {(r["player_id"], r["date"]): r for r in client.upserted}
-    assert all(r["team_abbrev"] == "TOR" and r["team_name"] == local_store.to_place("TOR") for r in client.upserted)
-
-    # Debut: NULL stats, NOT 0 - the club has no games before it. Name is an
-    # identity, resolved once per goalie, so the feed's full spelling rides
-    # every row of his, including dates the feed never covered.
-    debut = rows[(9001, "2023-10-08")]
-    assert debut["gaa"] is None and debut["games_played"] is None and debut["save_pct"] is None
-    assert debut["name"] == "Ilya Samsonov"
-
-    # Entering 2023-10-12: two prior, 3 GA / 120 min = 1.5 GAA, 52 saves / 55 shots.
-    asof = rows[(9001, "2023-10-12")]
-    assert asof["gaa"] == pytest.approx(1.5)
-    assert asof["save_pct"] == pytest.approx(52 / 55)
-    assert asof["record"] == "1-1-0"
-    assert asof["shutouts"] == 0
-    assert asof["games_played"] == 2
-    # The feed resolved to this appearance row, so the full spelling ships.
-    assert asof["name"] == "Ilya Samsonov"
-
-    # The debut the feed IS covering but whose name does not match it keeps the
-    # box-score fallback. A name mismatch must never hand one goalie's history
-    # to a different row subject.
-    doe = rows[(9002, "2023-10-12")]
-    assert doe["gaa"] is None
-    assert doe["name"] == "J. Doe"
-
-
-def test_publish_goalies_without_features_writes_nothing(tmp_path, monkeypatch):
-    conn = local_store.connect(tmp_path / "raw.sqlite")
-    conn.commit()
-    conn.close()
-
-    client = _FakeArchiveClient([])
-    monkeypatch.setattr(local_store, "config", lambda: ("prod", client))
-
-    written = local_store.publish_goalies("20232024", db_path=tmp_path / "raw.sqlite")
-
-    assert written == 0
-    assert client.table_names == []
-
-
-def test_publish_team_env_dev_fails_loud(tmp_path, monkeypatch):
-    """A stale ENV=dev publish fails loud: no PostgREST 404, no silent write.
-
-    Team-Stats-backtrack-dev was deleted (rows 2026-10-24; empty shell
-    dropped Oct 2026, docs/backtrack_dev_deleted.md), so a dev-resolved
-    publish must raise via guard_backtrack_table BEFORE any Supabase
-    request is attempted.
-    """
-    conn = local_store.connect(tmp_path / "store.sqlite")
-    conn.execute(
-        "INSERT INTO derived_team_stats (season, team_abbrev, game_date, game_id, tgpg, otga, otshga)"
-        " VALUES ('20232024', 'BOS', '2023-10-05', 20001, '', '', '')"
-    )
-    conn.commit()
-    conn.close()
-
-    monkeypatch.setattr(local_store, "config", lambda: ("dev", None))
-    with pytest.raises(RuntimeError, match="no longer exists"):
-        local_store.publish_team("20232024", db_path=tmp_path / "store.sqlite")

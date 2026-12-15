@@ -48,9 +48,6 @@ Usage::
     uv run python ml/local_store.py --build 20232024
     uv run python ml/local_store.py --derive 20232024
     uv run python ml/local_store.py --feeds 20232024
-    uv run python ml/local_store.py --publish 20232024
-    uv run python ml/local_store.py --publish-team 20232024
-    uv run python ml/local_store.py --publish-goalies 20232024
     uv run python ml/local_store.py --stats
 """
 
@@ -63,7 +60,6 @@ from pathlib import Path
 
 sys.path.append(str(Path(__file__).resolve().parent))
 
-from deleted_env_tables import guard_backtrack_table  # noqa: E402
 from goalie_client import fetch_goalies, parse_goalies  # noqa: E402
 from lineup_reconstruct import reconstruct_game  # noqa: E402
 from nhl_client import (  # noqa: E402
@@ -76,8 +72,6 @@ from nhl_client import (  # noqa: E402
     fetch_shiftcharts,
     season_games,
 )
-from reconstruct import config  # noqa: E402 - lazy Supabase client, only needed by --publish
-from team_map import to_place  # noqa: E402
 from tims_client import fetch_history, parse_history  # noqa: E402
 
 DB_PATH = Path(__file__).resolve().parents[1] / "data" / "raw_nhl.sqlite"
@@ -1871,318 +1865,6 @@ def _box_name_matches(box_name, want_last, want_initial):
     return last.lower() == want_last and initial.split("-")[0][:1].lower() == want_initial
 
 
-def _archive_names(supabase, table, player_ids):
-    """Full names from the archive being replaced, for one set of players.
-
-    The archive stores full names ("Brent Burns") where box scores carry
-    initials ("B. Burns"), so its spelling is what a drop-in replacement should
-    ship. Chunked ``in_`` filters rather than one call: several hundred ids in
-    a single filter make a URL long enough to trip proxy limits, and paging the
-    whole table would read a hundred thousand rows for a few hundred names. A
-    player the archive never saw simply has no entry, and publish falls back to
-    the box-score spelling.
-    """
-    ids = sorted(player_ids)
-    names = {}
-
-    for start in range(0, len(ids), 100):
-        page = supabase.table(table).select("player_id,name").in_("player_id", ids[start : start + 100]).execute()
-        for record in page.data or []:
-            if record.get("name"):
-                names.setdefault(record["player_id"], record["name"])
-
-    return names
-
-
-def publish(season, db_path=DB_PATH):
-    """Upsert derived features into Player-Snapshots-backtrack-{ENV}.
-
-    Reads from the raw store rather than re-crawling: that is the point of the raw
-    layer. Adding a feature column means re-running --derive and this, and nothing
-    else.
-
-    ``name`` prefers the archive's full spelling over the box score's initials -
-    see ``_archive_names``.
-
-    Only columns the table actually declares are sent. PostgREST rejects an entire
-    batch on an unknown column, so a feature that exists locally but has no column
-    in Supabase yet would fail the whole publish rather than just be skipped.
-    """
-    conn = sqlite3.connect(db_path)
-    conn.row_factory = sqlite3.Row
-
-    rows = conn.execute(
-        """
-        SELECT d.player_id, d.game_date, d.gpg, d.five_gpg, d.ppg, d.hgpg, d.hppg, pg.goals,
-               l.lineup_unit, l.lineup_position_group, l.pp_unit, l.lineup_status
-        FROM player_games pg
-        -- Goalies are excluded, matching reconstruct.py. They have no
-        -- meaningful gpg and their as-of-date stats live in goalie_features,
-        -- published to Goalie-Snapshots-backtrack. Position comes from the box
-        -- score's stat block, so this is the roster's own classification.
-        JOIN derived_features d
-          ON d.player_id = pg.player_id AND d.game_date = pg.game_date AND d.season = pg.season
-        LEFT JOIN player_lineups l
-          ON l.player_id = pg.player_id AND l.game_id = pg.game_id
-        WHERE pg.season = ? AND pg.position <> 'G' AND d.season = ?
-        """,
-        (season, season),
-    ).fetchall()
-
-    if not rows:
-        print(f"{season}: no derived features")
-        conn.close()
-        return 0
-
-    # name and team_name are per-player and per-player-per-game respectively; the
-    # raw rows are the only place either is stored. team_name needs the
-    # abbreviation->place mapping, so it is resolved through team_map. The raw
-    # name is the box score's abbreviated spelling; the archive's full names
-    # override it at payload time, because the archive is the table being
-    # replaced and its spelling is what consumers already display.
-    raw_names = {
-        r["player_id"]: r["name"]
-        for r in conn.execute("SELECT DISTINCT player_id, name FROM player_games WHERE name IS NOT NULL")
-    }
-    teams = {
-        (r["player_id"], r["game_date"]): r["team_abbrev"]
-        for r in conn.execute("SELECT player_id, game_date, team_abbrev FROM player_games")
-    }
-    homes = {
-        (r["player_id"], r["game_date"]): r["home"]
-        for r in conn.execute("SELECT player_id, game_date, home FROM player_games")
-    }
-
-    env_name, supabase = config()
-    table = guard_backtrack_table(f"Player-Snapshots-backtrack-{env_name}")
-    full_names = _archive_names(supabase, f"Player-Snapshots-{env_name}", {r["player_id"] for r in rows})
-
-    # Historic pick groups and projected starters, read back from the daily
-    # feed tables that build/--feeds populated. Reading SQL rather than the
-    # helper APIs keeps publish purely local: the JSON caches and the ingest
-    # pass are the only places that ever touch the network.
-    tims_by_date = {}
-    for r in conn.execute("SELECT game_date, player_id, group_id FROM tims_daily WHERE season = ?", (season,)):
-        tims_by_date.setdefault(r["game_date"], {})[r["player_id"]] = r["group_id"]
-    mapped = sum(len(groups) for groups in tims_by_date.values())
-    print(f"tims: {mapped} player entries across {len(tims_by_date)} game date(s)")
-
-    payload = []
-    for r in rows:
-        key = (r["player_id"], r["game_date"])
-        payload.append(
-            {
-                "date": r["game_date"],
-                "player_id": r["player_id"],
-                "name": full_names.get(r["player_id"]) or raw_names.get(r["player_id"]) or f"player-{r['player_id']}",
-                "team_name": to_place(teams.get(key)),
-                "home": bool(homes.get(key)) if homes.get(key) is not None else None,
-                "gpg": r["gpg"],
-                "five_gpg": r["five_gpg"],
-                # Single-season rate, an additional column (see
-                # 20261009_add_ppg_player_snapshots_backtrack.sql). hgpg/hppg
-                # below are the archive's own 3-year windows.
-                "ppg": r["ppg"],
-                # 3-year windows per get_hgpg/get_hppg(years=3) - compute_historic.
-                # NULL on 20212022/20222023 rows until 20192020/20202021 exist in
-                # the store; sending NULL is correct there (it is the value, and
-                # the columns are already NULL in the table).
-                "hgpg": r["hgpg"],
-                "hppg": r["hppg"],
-                # 0 for a skater the challenge never listed that day, matching
-                # the archive's convention (test fixtures carry tims: 0).
-                "tims": tims_by_date.get(r["game_date"], {}).get(r["player_id"], 0),
-                # Training label from the game itself: did this skater score
-                # in it. The box score's goals column is ground truth and
-                # covers every published row; the challenge helper's own
-                # graded flag agrees with it on every listed skater checked
-                # (159/159 on 2023-10-14), so no second source is needed.
-                "scored": 1 if r["goals"] else 0,
-                # ACTUAL deployment from shift charts - see lineup_reconstruct.
-                "lineup_unit": r["lineup_unit"],
-                "lineup_position_group": r["lineup_position_group"],
-                "pp_unit": r["pp_unit"],
-                "lineup_status": r["lineup_status"],
-            }
-        )
-
-    # The 16 shot/TOI + club columns (shot-columns migration). attach is a
-    # probe-gated no-op until the migration has landed on this env's table,
-    # so a publish racing the owner's DDL degrades to today's payload
-    # instead of 400-ing the whole batch (spec gotcha 5).
-    from publish_shot_cols import attach_shot_columns  # noqa: PLC0415
-
-    payload = attach_shot_columns(payload, table)
-
-    written = 0
-    batch_size = 500
-
-    for start in range(0, len(payload), batch_size):
-        batch = payload[start : start + batch_size]
-        supabase.table(table).upsert(batch, on_conflict="date,player_id", returning="minimal").execute()
-        written += len(batch)
-
-    conn.close()
-    print(f"published {written} row(s) to {table}")
-
-    return written
-
-
-def publish_team(season, db_path=DB_PATH):
-    """Upsert derived_team_stats into Team-Stats-backtrack-{ENV}.
-
-    Separate from publish() because the grain differs: one row per team-game here,
-    one row per player-game there. Writing them through the same path would put team
-    attributes on player rows and reintroduce the ~21x duplication the table split
-    exists to avoid.
-    """
-    conn = sqlite3.connect(db_path)
-    conn.row_factory = sqlite3.Row
-
-    rows = conn.execute(
-        "SELECT season, team_abbrev, game_date, game_id, tgpg, otga, otshga FROM derived_team_stats WHERE season = ?",
-        (season,),
-    ).fetchall()
-
-    if not rows:
-        print(f"{season}: no derived team stats")
-        conn.close()
-        return 0
-
-    env_name, supabase = config()
-    table = guard_backtrack_table(f"Team-Stats-backtrack-{env_name}")
-
-    payload = [
-        {
-            "season": r["season"],
-            "team_abbrev": r["team_abbrev"],
-            # Denormalised so a reader does not need team_map.py to get a place name.
-            "team_name": to_place(r["team_abbrev"]),
-            "date": r["game_date"],
-            "game_id": r["game_id"],
-            "tgpg": r["tgpg"],
-            "otga": r["otga"],
-            "otshga": r["otshga"],
-        }
-        for r in rows
-    ]
-
-    written = 0
-    batch_size = 500
-
-    for start in range(0, len(payload), batch_size):
-        batch = payload[start : start + batch_size]
-        supabase.table(table).upsert(batch, on_conflict="season,team_abbrev,game_id", returning="minimal").execute()
-        written += len(batch)
-
-    conn.close()
-    print(f"published {written} team row(s) to {table}")
-
-    return written
-
-
-def publish_goalies(season, db_path=DB_PATH):
-    """Upsert goalie_features into Goalie-Snapshots-backtrack-{ENV}.
-
-    Same shape as publish_team: separate from publish() because the grain
-    differs. A goalie's as-of-date stats are properties of the GOALIE, and the
-    player table no longer carries them denormalised - it stopped with the
-    opp_goalie_* block (20261008_add_player_snapshots_backtrack.sql's DROP
-    retrofit). Joining the player table on (date, opposing team_abbrev) puts
-    the night's goalie next to each pick row.
-
-    ``goalie_features`` is the derived source - the strictly-before, per-club
-    window over raw player_games (see its SCHEMA comment for the verification
-    against club-stats). name prefers the daily starter feed's full spelling,
-    resolved to the appearance row the way publish() used to resolve it;
-    box-score initials are the fallback.
-    """
-    conn = sqlite3.connect(db_path)
-    conn.row_factory = sqlite3.Row
-
-    rows = conn.execute(
-        "SELECT player_id, team_abbrev, game_date, gaa, save_pct, record,"
-        " shutouts, games_played FROM goalie_features WHERE season = ?"
-        " ORDER BY game_date, player_id",
-        (season,),
-    ).fetchall()
-
-    if not rows:
-        print(f"{season}: no goalie features")
-        conn.close()
-        return 0
-
-    env_name, supabase = config()
-    table = guard_backtrack_table(f"Goalie-Snapshots-backtrack-{env_name}")
-
-    # Names. Box scores print initials ("I. Samsonov"); the daily starter feed
-    # carries the full spelling ("Ilya Samsonov"), so it is resolved to the
-    # appearance row with the same last-name + initial match publish() used.
-    # A goalie the feed never covered keeps the box-score spelling.
-    box_names = {}
-    for r in conn.execute(
-        "SELECT player_id, name FROM player_games WHERE season = ? AND position = 'G' AND name IS NOT NULL"
-        " ORDER BY game_id",
-        (season,),
-    ):
-        box_names.setdefault(r["player_id"], r["name"])
-
-    appearances = {}
-    for r in conn.execute(
-        "SELECT game_date, team_abbrev, player_id, name FROM player_games"
-        " WHERE season = ? AND position = 'G' AND goals_against IS NOT NULL",
-        (season,),
-    ):
-        appearances.setdefault((r["game_date"], r["team_abbrev"]), []).append((r["player_id"], r["name"]))
-
-    full_names = {}
-    for r in conn.execute("SELECT game_date, team_abbrev, goalie_name FROM goalies_daily WHERE season = ?", (season,)):
-        matched = _match_goalie(
-            r["goalie_name"],
-            appearances.get((r["game_date"], r["team_abbrev"]), []),
-        )
-        if matched is not None:
-            full_names.setdefault(matched, r["goalie_name"])
-
-    resolved = sum(1 for p in {r["player_id"] for r in rows} if p in full_names)
-    print(
-        f"goalie names: {resolved}/{len({r['player_id'] for r in rows})} from the starter feed,"
-        " the rest from box-score initials"
-    )
-
-    payload = []
-    for r in rows:
-        payload.append(
-            {
-                "season": season,
-                "player_id": r["player_id"],
-                "team_abbrev": r["team_abbrev"],
-                "team_name": to_place(r["team_abbrev"]),
-                "date": r["game_date"],
-                "name": full_names.get(r["player_id"]) or box_names.get(r["player_id"]) or f"goalie-{r['player_id']}",
-                # NULL on the club debut, never 0 - see the migration comment.
-                "gaa": r["gaa"],
-                "save_pct": r["save_pct"],
-                "record": r["record"],
-                "shutouts": r["shutouts"],
-                "games_played": r["games_played"],
-            }
-        )
-
-    written = 0
-    batch_size = 500
-
-    for start in range(0, len(payload), batch_size):
-        batch = payload[start : start + batch_size]
-        supabase.table(table).upsert(batch, on_conflict="season,player_id,date", returning="minimal").execute()
-        written += len(batch)
-
-    conn.close()
-    print(f"published {written} goalie row(s) to {table}")
-
-    return written
-
-
 def main():  # noqa: PLR0911 - one return per CLI mode; a dispatch table would obscure the flow
     parser = argparse.ArgumentParser(description="Local SQLite raw store for NHL per-game data.")
     parser.add_argument("--build", metavar="SEASON", help="Load raw rows for one season from the cache.")
@@ -2205,9 +1887,6 @@ def main():  # noqa: PLR0911 - one return per CLI mode; a dispatch table would o
         metavar="SEASON",
         help="Re-ingest tims_daily and goalies_daily from the tims_raw/goalies_raw payloads.",
     )
-    parser.add_argument("--publish", metavar="SEASON", help="Upsert player features into Supabase.")
-    parser.add_argument("--publish-team", metavar="SEASON", help="Upsert team stats into Supabase.")
-    parser.add_argument("--publish-goalies", metavar="SEASON", help="Upsert goalie stats into Supabase.")
     parser.add_argument("--stats", action="store_true", help="Summarise what is stored.")
     parser.add_argument("--db", default=str(DB_PATH))
     args = parser.parse_args()
@@ -2260,18 +1939,6 @@ def main():  # noqa: PLR0911 - one return per CLI mode; a dispatch table would o
         written = ingest_challenge_feeds(conn, args.feeds)
         conn.close()
         print(f"feeds -> {written} row(s) ingested for {args.feeds}")
-        return 0
-
-    if args.publish:
-        publish(args.publish, db_path=Path(args.db))
-        return 0
-
-    if args.publish_team:
-        publish_team(args.publish_team, db_path=Path(args.db))
-        return 0
-
-    if args.publish_goalies:
-        publish_goalies(args.publish_goalies, db_path=Path(args.db))
         return 0
 
     parser.print_help()
