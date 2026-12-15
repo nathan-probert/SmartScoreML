@@ -1,0 +1,446 @@
+name: ML Daily Picks
+
+# Predict-only daily ML picks (Picks-{ENV}) - the replacement for the retired
+# MLPicks Lambda/image surface. SAME inference path (the artifact -> Supabase
+# read -> build_frame/add_derived -> ensemble rank-mean -> daily_picks) with
+# the ONE write mode stat_update in
+# ml/run_daily_picks.py: fill ONLY the stat column
+# on the site's OWN full-slate Picks-{ENV} rows (no wipe, no insert; the
+# top-3 challenge picks are log/summary output). The script's CLI is exactly
+# three knobs - --date, --dry, --env (dev|prod; unset = the step-level ENV
+# below): source is HARD-PINNED to prod and history is the ONE shared
+# -prod ledger (the Picks table is NEVER wiped by the ML path); $0.00 infra.
+# docs/ml-picks-runbook.md.
+
+on:
+  workflow_dispatch:
+    inputs:
+      date:
+        description: 'Slate date YYYY-MM-DD (default: ET-today)'
+        required: false
+        default: ''
+      dry:
+        description: 'Smoke run: assemble the picks, skip the Picks write'
+        type: boolean
+        required: false
+        default: false
+      run_nightly:
+        description: 'Also run the nightly ledger pass (pull/backfill/features/push). With the `date` input set it publishes THAT slate (the repair path for a missed cron), then the picks job runs for the same date. NOTE: a kick or plain dispatch self-heals automatically now (the nightly gate publishes a missing slate date) - run_nightly is only needed to force a re-publish of an existing date'
+        type: boolean
+        required: false
+        default: false
+      # Manual-dispatch override of the job-level ENV (below) - the fail-safe
+      # default 'prod' means a dispatch that forgets the input still lands on
+      # Picks-prod, never on a silent fallback. Scheduled and
+      # repository_dispatch runs DO NOT read this input at all: they resolve
+      # ONLY the job-level ENV: prod (the "Resolve the picks ENV" step), so a
+      # cron run can never drift to dev. docs/ml-picks-runbook.md §1 (env matrix).
+      environment:
+        description: 'Picks table to stat-fill (dev|prod). Source (prod) and the shared history ledger are hard-pinned, not knobs'
+        type: string
+        required: false
+        default: prod
+  # Per-game kicks (race-fixed): each TriggerStateMachineAt_* rule
+  # (utility.py schedule_run, game_start + PIPELINE_RESTART_OFFSET_MIN)
+  # restarts the pipeline state machine, whose final KickMLPicks state
+  # invokes the MLPicksKick Lambda - which repository_dispatches here, only
+  # AFTER the run's SaveToDb/PublishToDb writes completed (so the pass never
+  # reads stale groups). The nightly cron remains the default full-day
+  # fallback pass, and this path is ADDITIVE.
+  # CUTOVER: disabled until SmartScore's copy is retired and MLPicksKick's
+  # GITHUB_REPO points here (see README "Cutover"). Uncomment both triggers
+  # in the same PR that deletes the workflow from SmartScore.
+  # repository_dispatch:
+  #   types: [ml-picks-game]
+
+  # The nightly ledger pass (the `nightly` job below): 09:30 UTC = 04:30 ET
+  # at latest in winter - every game has been FINAL for hours, and the
+  # features it publishes target TOMORROW's slate for the next morning's
+  # kicks.
+  # schedule:
+  #   - cron: '30 9 * * *'
+
+permissions:
+  contents: read
+
+# Picks writes are per-day upserts; serialize reruns rather than racing them.
+concurrency:
+  group: ml-picks
+  cancel-in-progress: false
+
+jobs:
+  picks:
+    runs-on: ubuntu-latest
+    # picks ALWAYS needs nightly now: on a healthy day nightly is just the
+    # gate step (one PostgREST read that skips the ledger pass) and picks
+    # starts seconds later; when the gate finds no rows for the slate date
+    # (a missed cron), nightly publishes them first and picks runs after -
+    # no race against the publish it depends on. `needs` on a job whose
+    # publish was skipped still yields success; a FAILED nightly (the
+    # self-heal's own publish broke) blocks picks: there is nothing to
+    # read. Hence always() + the skipped/success whitelist.
+    needs: [nightly]
+    # One condition, not two (a second `if:` key would silently be dropped
+    # as a duplicate YAML key):
+    #  * not schedule - the nightly `schedule` trigger belongs to the
+    #    `nightly` job; a scheduled picks pass at 04:30 ET would exit
+    #    cleanly ("no live snapshot rows") - skip it instead of burning a
+    #    runner;
+    #  * needs gate - on schedule/repository_dispatch the nightly job is
+    #    SKIPPED, and `needs` on a skipped job would skip picks too, hence
+    #    always() + the skipped/success whitelist (a FAILED nightly blocks
+    #    picks: there is nothing to read).
+    if: >-
+      always() &&
+      github.event_name != 'schedule' &&
+      (needs.nightly.result == 'skipped' || needs.nightly.result == 'success')
+    # The picks pass is now narrow: one bounded gap-fill (a couple of NHL API
+    # requests per missing completed day - rarely more than yesterday's slate)
+    # + one artifact download + inference over published history. 45 min keeps
+    # a pathological NHL API lag (a long missing-days gap, capped at 14) from
+    # hanging the job; typical runs finish well under 10.
+    timeout-minutes: 45
+    env:
+      # Scheduled + repository_dispatch runs resolve ONLY this job-level
+      # default (schedule has no `inputs` path): prod, i.e. Picks-prod /
+      # Player-Snapshots-prod / *-backtrack-prod. Manual workflow_dispatch
+      # overrides it per-run via the `environment` input (WRITE side only)
+      # at the "Resolve the picks ENV" step (ENV:
+      # steps.picks_env.outputs.picks_env on the script steps). The
+      # LIVE-READ source and the history are NOT env knobs at all: the
+      # script hard-pins source=prod and reads the ONE shared -prod ledger
+      # (run_daily_picks' SOURCE_ENV/HISTORY_ENV constants + the
+      # shared-ledger routing, 027ef47). GitHub Actions sets job/step env
+      # in the PROCESS env before `python` starts, so config.py's
+      # import-time read (config.ENV =
+      # os.environ.get("ENV", "dev"), config.py:12) resolves it
+      # unambiguously - the step-level ENV IS the bind point.
+      # docs/ml-picks-runbook.md §1.
+      ENV: prod
+      SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+      SUPABASE_API_KEY: ${{ secrets.SUPABASE_API_KEY }}
+      SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
+      # Artifact-fact convention: whatever the last owner refresh pushed, under
+      # the dated prefix read at run time (prefix predict/ml = both S3's
+      # ML_ARTIFACT_PREFIX and Storage's ML_ARTIFACT_STORAGE_PREFIX).
+      # DEFAULT source is SUPABASE STORAGE (ML_STORAGE_BUCKET bucket
+      # `ml-artifacts`, PRIVATE bucket, read with the SUPABASE_* secrets the
+      # job already needs - NO extra owner secret). The S3 read (ML_S3_BUCKET)
+      # stays OPTIONAL for owner-side AWS setups. docs/ml-picks-runbook.md §2/§3
+      ML_STORAGE_BUCKET: ${{ secrets.ML_STORAGE_BUCKET || 'ml-artifacts' }}
+      ML_ARTIFACT_STORAGE_PREFIX: predict/ml
+      ML_S3_BUCKET: ${{ secrets.ML_S3_BUCKET }}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v6
+
+      - name: Set up Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+
+      - name: Cache uv
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/setup-uv-cache
+          key: uv-${{ runner.os }}-${{ hashFiles('uv.lock') }}
+          restore-keys: |
+            uv-${{ runner.os }}-
+
+      # Mirror of deploy.yml's deploy-job install (uv sync --no-dev, pinned
+      # by uv.lock) - runtime deps only; lint/dev groups are not needed here.
+      - name: Install dependencies
+        run: uv sync --frozen --no-dev
+
+      # ---------------- Stage-2 gap-fill (published per-game raw columns) ----
+      # The 14 shot/TOI features are recomputed EXACTLY at inference time from
+      # the published per-game record in Supabase (run_daily_picks.
+      # shot_block_from_history -> model.shot_features_from_games over the
+      # stage-2 raw columns game_goals/game_shots/game_toi_min). This FIRST
+      # step tops up any completed game days the nightly publish has not
+      # covered yet - bounded: the schedule endpoint once per missing DAY
+      # (typically exactly one: yesterday) plus one boxscore request per
+      # FINAL game that day; NO season sweeps, no local store, no dumps.
+      # Games in a non-terminal state (LIVE/FUT) are skipped - the
+      # fetch_boxscore cache-hostage guard (backfill_missing_days.
+      # TERMINAL_GAME_STATES) - and replayed on a later pass once final.
+      # dry=true: the step runs READ-ONLY (fetch + log, no upserts) and the
+      # inference pass below also skips its Picks write.
+      # NOTE: this step needs the stage-2 DDL to have landed on
+      # Player-Snapshots-backtrack-{env}; run_daily_picks fails loudly naming
+      # 20261027_add_per_game_raw_columns_player_snapshots_backtrack.sql if
+      # the columns are missing.
+      - name: Resolve the slate date (ET)
+        id: slate
+        run: |
+          D="${DISPATCH_DATE:-$(TZ=America/Toronto date +%F)}"
+          echo "et_date=${D}" >> "$GITHUB_OUTPUT"
+        env:
+          DISPATCH_DATE: ${{ inputs.date || github.event.client_payload.date }}
+      # ENV resolution - the safety-critical, fail-closed form:
+      #  * scheduled + repository_dispatch runs (no dispatch input) resolve
+      #    ONLY the job-level env: ENV: prod -> Picks-prod; no silent env
+      #    default can land them on the wrong Picks table;
+      #  * workflow_dispatch overrides via the `environment` input (default
+      #    prod; set dev to stat-fill Picks-dev). The WRITE env decides
+      #    NOTHING else: the LIVE read is PLAYER-Snapshots-prod (hard-pinned,
+      #    source=prod: prod is the source of truth for feature reads; the
+      #    -dev backtrack/live shells are gone as tables-of-record) and the
+      #    history is the ONE shared -prod ledger.
+      #    `inputs.environment` is NOT referenced unconditionally: on a
+      #    schedule event it resolves EMPTY, and an empty step-level ENV
+      #    would override the job-level prod -> config.ENV's 'dev' fallback.
+      #    Gated the other way round (empty -> job ENV), that cannot happen.
+      #  * the resolved value is whitelisted dev|prod (uncommented, this is
+      #    the ONLY whitelist left) and echoed so the resolved write target
+      #    is visible in the job log ("env: prod") - hard-fail otherwise.
+      # The step-level ENV below binds the SAME resolved value to both script
+      # steps (GitHub Actions puts it in the process env before python
+      # starts, so config.py's import-time read is unambiguous).
+      - name: 'Resolve the picks ENV (write side)'
+        id: picks_env
+        env:
+          DISPATCH_ENV: ${{ inputs.environment }}
+        run: |
+          RESOLVED="${DISPATCH_ENV}"
+          if [ -z "${RESOLVED}" ]; then
+            RESOLVED="${ENV}"
+          fi
+          case "${RESOLVED}" in
+            dev|prod) ;;
+            *)
+              echo "::error::environment must be dev or prod (got '${RESOLVED}')"
+              exit 1 ;;
+          esac
+          echo "env: ${RESOLVED}"
+          echo "picks_env=${RESOLVED}" >> "$GITHUB_OUTPUT"
+      - name: Backfill the last published date's missing completed game days (NHL API, bounded)
+        env:
+          DISPATCH_DRY: ${{ inputs.dry || github.event.client_payload.dry }}
+          ENV: ${{ steps.picks_env.outputs.picks_env }}
+        run: |
+          # through YESTERDAY (ET): the picks pass's own first step re-invokes
+          # the helper (backfill_missing_days.backfill) with the same window;
+          # the per-date markers make the second call a no-op skip. Games on
+          # the slate date itself are never backfilled here - they are not
+          # final when the morning run fires.
+          echo "env: ${ENV}"
+          ARGS="--env ${ENV} --through-date $(TZ=America/Toronto date -d yesterday +%F)"
+          if [ "${DISPATCH_DRY:-false}" == "true" ]; then
+            ARGS="${ARGS} --dry"
+            echo "dry=true: the backfill step runs READ-ONLY (no upserts)"
+          fi
+          uv run --frozen python ml/backfill_missing_days.py ${ARGS}
+      # Prior stages this replaced (both REMOVED from the picks path):
+      #  * `dump_store.py --load` (rebuild data/raw_nhl.sqlite from the
+      #    committed data/dumps/ dumps) and `refresh_store.py --skip-load`
+      #    (incremental NHL crawl of the current season, incl. the
+      #    data/cache crawl-cache step). The runner no longer holds or
+      #    rebuilds the raw store at all: Supabase IS the live data plane,
+      #    the dumps stay the committed backup, and refresh_store.py
+      #    survives ONLY as an owner-side offline utility (make
+      #    backtrack-refresh) for store maintenance.
+
+      # Artifact source step: the script resolves the artifact in this order
+      # (docs/ml-picks-runbook.md §2): --artifact PATH (local file, always
+      # wins) -> S3 bucket/prefix (only when ML_S3_BUCKET is configured AND
+      # AWS credentials exist) -> Supabase Storage ML_STORAGE_BUCKET/prefix
+      # (the DEFAULT here: same SUPABASE_* secrets this job already needs -
+      # no AWS at all). If S3 is configured but its secrets are absent, the
+      # run falls through to Storage automatically.
+      # Steps 3+4: run_daily_picks fetches the artifact (Storage dated-prefix
+      # latest by default) then performs inference via model.py + its
+      # stat-only Picks PATCH (stat_update) - the same inference path the
+      # handler ran.
+
+      # Trigger-source resolution, workflow_dispatch semantics preserved:
+      # explicit inputs.date/inputs.dry win; repository_dispatch (the
+      # per-game kick, fired from the state machine's KickMLPicks state)
+      # supplies client_payload {date, dry, context: 'post-game-start'}.
+      # Multiple kicks per date are fine and expected (one per state-machine
+      # run): each is one extra idempotent pass - the write is stat_update
+      # (the ONLY mode): a read-modify-write per-row PATCH of ONLY the stat
+      # column, so a repeat pass for a date re-fills the CURRENT slate
+      # (never wipes, never inserts). The live read is Player-Snapshots-prod
+      # and the history is the shared -prod ledger regardless of ENV
+      # (hard-pinned in run_daily_picks).
+      # docs/ml-picks-runbook.md ("Per-game kick").
+      - name: Run the daily ML picks pass
+        env:
+          DISPATCH_DATE: ${{ inputs.date || github.event.client_payload.date }}
+          DISPATCH_DRY: ${{ inputs.dry || github.event.client_payload.dry }}
+          # WRITE side: the resolved picks env -> Picks-{ENV} (config.ENV).
+          ENV: ${{ steps.picks_env.outputs.picks_env }}
+        run: |
+          echo "env: ${ENV}"
+          # The write env stays ENV (unset --env = config.ENV's process-env
+          # import read; the step-level env IS the bind); --env is passed
+          # explicitly only to keep the target visible - it carries the SAME
+          # resolved value. NO --write-mode/--source-env/--history-env:
+          # those CLI knobs are removed - the mode is stat_update and the
+          # source/history are hard pins inside the script.
+          ARGS="--env ${ENV}"
+          if [ -n "${DISPATCH_DATE}" ]; then
+            ARGS="${ARGS} --date ${DISPATCH_DATE}"
+          fi
+          if [ "${DISPATCH_DRY}" == "true" ]; then
+            ARGS="${ARGS} --dry"
+          fi
+          echo "Trigger context: ${{ github.event_name }} (date:'${DISPATCH_DATE}' dry:'${DISPATCH_DRY}')"
+          uv run --with lightgbm==4.7.0 python ml/run_daily_picks.py ${ARGS}
+          # diagnostics for the job-summary wiring (per-step GITHUB_STEP_SUMMARY files)
+          echo "step summary file: ${GITHUB_STEP_SUMMARY:-UNSET}"
+          if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then wc -c "${GITHUB_STEP_SUMMARY}" || true; fi
+
+      # Step 5: the script prints the single structured SMARTSCORE_ML_PICKS
+      # log line and appends the headline to $GITHUB_STEP_SUMMARY; this step
+      # surfaces the run verdict in the job log as well.
+      - name: Job summary
+        if: always()
+        run: |
+          # NB: GITHUB_STEP_SUMMARY is a PER-STEP file - this step's own file
+          # is always empty, so testing it here was meaningless (every run
+          # printed "did not reach job_summary"). The headline lives in the
+          # picks step's file, concatenated into the run's Summary tab; the
+          # picks step's log now names it explicitly (see job_summary).
+          echo "The top-3 headline is in the run's Summary tab (written by the picks step)."
+
+  # The nightly ledger pass (publish_daily_features.py / ml_ledger.py): the
+  # full backtrack history lives in Supabase Storage as one compressed
+  # SQLite file per season (ml/ledger/<season>.sqlite.gz) - the free plan's
+  # 50 MB per-file upload cap holds because each season is ~4-6 MB gz. This
+  # job runs ONCE per night, AFTER the day's games end and BEFORE the next
+  # morning's first kick:
+  #   pull   - download every season file, materialize the working ledger
+  #   backfill - yesterday's FINAL games' per-game raw stats into the ledger
+  #   compute  - tomorrow's slate's 20 history-derived features (the EXACT
+  #              frame pipeline the run uses, over the ledger)
+  #   publish  - upsert them to ML-Daily-Features-prod (~700 rows - the
+  #              small table the kicks read instead of the 560 MB tables)
+  #   push     - re-split the ledger and upload the season files whose bytes
+  #              changed (gzip is deterministic: history is write-once)
+  # The daily kicks then never read the big Supabase tables; if this job
+  # fails, the kicks fall back per player to the last published feature row
+  # (warn + continue). docs/ml-ledger-runbook.md.
+  nightly:
+    # The schedule fires the UNGATED ledger pass. Kicks (repository_dispatch)
+    # and manual dispatches fire it as a SELF-HEAL: the gate step (one cheap
+    # PostgREST read, no checkout) runs the pass only when the slate date has
+    # no ML-Daily-Features-prod rows yet - i.e. when the picks job it feeds
+    # would otherwise fail loudly ("no rows for <date>") because the cron was
+    # dropped (the 2026-12-01 cron never fired). On a healthy day every
+    # kick's nightly job is one API read that skips in seconds; the old
+    # schedule-only design's concern (the nightly's ~6 min ledger read
+    # sitting in the queue ahead of kicked stat patches) now only applies on
+    # a broken day, where the first kick pays ~3 min to publish and then
+    # picks. docs/ml-ledger-runbook.md.
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || github.event_name == 'repository_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      ENV: prod
+      SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+      SUPABASE_API_KEY: ${{ secrets.SUPABASE_API_KEY }}
+      SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
+      ML_STORAGE_BUCKET: ${{ secrets.ML_STORAGE_BUCKET || 'ml-artifacts' }}
+    steps:
+      - name: 'Gate: does the slate date already have feature rows?'
+        id: gate
+        env:
+          # The SAME date resolution the picks job uses ("Resolve the slate
+          # date (ET)"): dispatch input > kick payload > ET-today.
+          DISPATCH_DATE: ${{ inputs.date || github.event.client_payload.date }}
+          # schedule (the nightly proper) + an explicit run_nightly dispatch
+          # (the manual repair) are UNGATED passes; everything else is gated.
+          UNGATED: ${{ github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.run_nightly == true) }}
+        run: |
+          DATE="${DISPATCH_DATE:-$(TZ=America/Toronto date +%F)}"
+          if [ "$UNGATED" = "true" ]; then
+            echo "publish=true" >> "$GITHUB_OUTPUT"
+            echo "publish_date=${DISPATCH_DATE}" >> "$GITHUB_OUTPUT"
+            echo "ungated ledger pass (publish_daily_features date=${DISPATCH_DATE:-tomorrow ET, default})"
+            exit 0
+          fi
+          # Self-heal path: publish THIS run's slate date only when the
+          # nightly never did. A failed read runs the pass anyway
+          # (fail-safe): the pass is an idempotent upsert, and blocking
+          # picks on a transient API blip would be worse than a redundant
+          # one.
+          ROWS=""
+          for _ in 1 2 3; do
+            ROWS=$(curl -sf --max-time 20 \
+              "${SUPABASE_URL}/rest/v1/ML-Daily-Features-prod?select=date&date=eq.${DATE}&limit=1" \
+              -H "apikey: ${SUPABASE_API_KEY}" \
+              -H "Authorization: Bearer ${SUPABASE_API_KEY}") && break
+            sleep 5
+          done
+          # PostgREST answers exactly "[]" for no match; no jq dependency.
+          if [ -n "$ROWS" ] && [ "$ROWS" != "[]" ]; then
+            echo "publish=false" >> "$GITHUB_OUTPUT"
+            echo "ML-Daily-Features-prod already has rows for ${DATE} - ledger pass skipped"
+          else
+            if [ -z "$ROWS" ]; then
+              echo "::warning::features-table read failed - running the ledger pass anyway (fail-safe)"
+            fi
+            echo "publish=true" >> "$GITHUB_OUTPUT"
+            echo "publish_date=${DATE}" >> "$GITHUB_OUTPUT"
+            echo "ML-Daily-Features-prod has no rows for ${DATE} - running the ledger pass before picks"
+          fi
+
+      # Everything below only runs when the gate says the pass is needed;
+      # on a healthy day the job ends here having spent seconds, no runner
+      # setup.
+      - name: Checkout code
+        if: steps.gate.outputs.publish == 'true'
+        uses: actions/checkout@v6
+
+      - name: Set up Python
+        if: steps.gate.outputs.publish == 'true'
+        uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+
+      - name: Install uv
+        if: steps.gate.outputs.publish == 'true'
+        uses: astral-sh/setup-uv@v5
+
+      - name: Cache uv
+        if: steps.gate.outputs.publish == 'true'
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/setup-uv-cache
+          key: uv-${{ runner.os }}-${{ hashFiles('uv.lock') }}
+          restore-keys: |
+            uv-${{ runner.os }}-
+
+      - name: Install dependencies
+        if: steps.gate.outputs.publish == 'true'
+        run: uv sync --frozen --no-dev
+
+      # The ledger split+publish (backfill through yesterday, features for
+      # the slate date, ML-Daily-Features upsert, changed-season upload).
+      # The date resolution per path:
+      #  * schedule / run_nightly dispatch - inputs.date when supplied,
+      #    else the default (tomorrow ET): the morning kicks predict
+      #    tomorrow's slate with these features;
+      #  * self-heal (a kick or plain dispatch whose slate date has no
+      #    rows) - the gate's resolved DATE: publish_daily_features can
+      #    only compute "tomorrow in ET" on its own, so a missing TODAY
+      #    must be named explicitly (2026-12-01's cron never fired and
+      #    2026-12-02's kicks had no rows to read).
+      - name: Pull ledger, backfill, publish daily features, push
+        if: steps.gate.outputs.publish == 'true'
+        run: |
+          DATE_ARGS=()
+          if [ -n "$PUBLISH_DATE" ]; then
+            DATE_ARGS+=(--date "$PUBLISH_DATE")
+          fi
+          uv run --with lightgbm==4.7.0 python ml/publish_daily_features.py --env prod "${DATE_ARGS[@]}"
+        env:
+          # Empty on schedule (publish stays on the tomorrow-ET default),
+          # the dispatch `date` on a manual repair run, the gate-resolved
+          # slate date on the kicks' self-heal path.
+          PUBLISH_DATE: ${{ steps.gate.outputs.publish_date }}
