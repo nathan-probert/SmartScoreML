@@ -47,18 +47,23 @@ on:
   # AFTER the run's SaveToDb/PublishToDb writes completed (so the pass never
   # reads stale groups). The nightly cron remains the default full-day
   # fallback pass, and this path is ADDITIVE.
-  # CUTOVER: disabled until SmartScore's copy is retired and MLPicksKick's
-  # GITHUB_REPO points here (see README "Cutover"). Uncomment both triggers
-  # in the same PR that deletes the workflow from SmartScore.
-  # repository_dispatch:
-  #   types: [ml-picks-game]
+  #
+  # ACTIVE SWITCH: SmartScore runs the same workflow until the cutover, and
+  # the two must never both run (they share the ledger and the Picks rows).
+  # Both jobs below only act on a kick or the cron when the repository
+  # variable ML_PICKS_ACTIVE is 'true' here; SmartScore's copy stands down
+  # when its own ML_PICKS_ACTIVE is 'false'. Flipping the two variables is
+  # the whole switch, and flipping them back is the rollback (README
+  # "Cutover"). Manual workflow_dispatch runs are never gated.
+  repository_dispatch:
+    types: [ml-picks-game]
 
   # The nightly ledger pass (the `nightly` job below): 09:30 UTC = 04:30 ET
   # at latest in winter - every game has been FINAL for hours, and the
   # features it publishes target TOMORROW's slate for the next morning's
   # kicks.
-  # schedule:
-  #   - cron: '30 9 * * *'
+  schedule:
+    - cron: '30 9 * * *'
 
 permissions:
   contents: read
@@ -93,6 +98,7 @@ jobs:
     if: >-
       always() &&
       github.event_name != 'schedule' &&
+      (github.event_name == 'workflow_dispatch' || vars.ML_PICKS_ACTIVE == 'true') &&
       (needs.nightly.result == 'skipped' || needs.nightly.result == 'success')
     # The picks pass is now narrow: one bounded gap-fill (a couple of NHL API
     # requests per missing completed day - rarely more than yesterday's slate)
@@ -337,7 +343,7 @@ jobs:
     # sitting in the queue ahead of kicked stat patches) now only applies on
     # a broken day, where the first kick pays ~3 min to publish and then
     # picks. docs/ml-ledger-runbook.md.
-    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || github.event_name == 'repository_dispatch'
+    if: github.event_name == 'workflow_dispatch' || vars.ML_PICKS_ACTIVE == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 45
     env:
