@@ -2,16 +2,17 @@
 
 The ML side of SmartScore: the nightly feature ledger, the daily picks that
 fill `stat` on `Picks-{ENV}`, model training, and the offline tools that built
-the historical store. It runs from `.github/workflows/ml-picks.yml` and talks to SmartScore only
+the historical store. It runs from `.github/workflows/nightly.yml` (ledger, then features) and
+`.github/workflows/ml-picks.yml` (picks), and talks to SmartScore only
 through Supabase.
 
 
-| Live path (run by `ml-picks.yml`) | Role |
+| Live path | Role |
 | --- | --- |
-| `backfill_missing_days.py` | Nightly: pull the ledger, backfill missed days |
-| `publish_daily_features.py` | Nightly: publish `ML-Daily-Features-prod` |
+| `ledger_job.py` (+ `ledger_sync.py`) | Nightly ledger job: pull the ledger, copy the last week of `Lineups-Actual-prod` into it, push. Data only, no NHL calls |
+| `publish_daily_features.py` | Nightly features job: read the ledger, publish `ML-Daily-Features-prod` |
 | `run_daily_picks.py` | Per slate: score the slate, write `stat` |
-| `ml_ledger.py`, `ml_history_store.py`, `model.py`, `lineup_project.py`, `nhl_client.py`, `team_map.py` | Imported by the three above |
+| `ml_ledger.py`, `ml_history_store.py`, `model.py`, `lineup_project.py`, `nhl_client.py`, `team_map.py` | Imported by the above |
 | `train_export.py` | Owner-run training and artifact upload |
 
 Everything else (`local_store.py`, `dump_store.py`, `refresh_store.py`,

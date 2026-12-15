@@ -1,0 +1,18 @@
+name: Set up Python and dependencies
+description: Python 3.12, uv, the uv cache and the locked runtime dependencies.
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-python@v6
+      with:
+        python-version: '3.12'
+    - uses: astral-sh/setup-uv@v5
+    - uses: actions/cache@v4
+      with:
+        path: ${{ runner.temp }}/setup-uv-cache
+        key: uv-${{ runner.os }}-${{ hashFiles('uv.lock') }}
+        restore-keys: |
+          uv-${{ runner.os }}-
+    - name: Install dependencies
+      shell: bash
+      run: uv sync --frozen --no-dev

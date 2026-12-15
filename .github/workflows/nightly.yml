@@ -1,0 +1,84 @@
+name: Nightly ledger and features
+
+# Two jobs, one after the other, once a night:
+#   ledger   - copy yesterday's games from SmartScore's Lineups-Actual-prod
+#              (box score lines, actual lineups, goalie starters) into the
+#              training ledger in Supabase Storage (ml/ledger_job.py). No NHL
+#              API calls and no ML: SmartScore collects the data.
+#   features - read the ledger and publish the slate's history-derived
+#              features to ML-Daily-Features-prod (ml/publish_daily_features.py).
+#              Read-only on the ledger.
+# 09:30 UTC = 4:30 AM EST / 5:30 AM EDT, after SmartScore's 08:00 UTC run has
+# recorded yesterday's games. docs/ml-ledger-runbook.md.
+#
+# ACTIVE SWITCH: both jobs only run on the schedule when the repository
+# variable ML_PICKS_ACTIVE is 'true' (SmartScore's copy runs until cutover).
+# Manual runs are never gated.
+
+on:
+  schedule:
+    - cron: '30 9 * * *'
+  workflow_dispatch:
+    inputs:
+      date:
+        description: 'Slate date for the features, YYYY-MM-DD (default: tomorrow in ET)'
+        required: false
+        default: ''
+      dry:
+        description: 'Dry run: no ledger upload, no feature publish'
+        type: boolean
+        required: false
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ml-nightly
+  cancel-in-progress: false
+
+env:
+  ENV: prod
+  SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+  SUPABASE_API_KEY: ${{ secrets.SUPABASE_API_KEY }}
+  SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
+  ML_STORAGE_BUCKET: ${{ secrets.ML_STORAGE_BUCKET || 'ml-artifacts' }}
+
+jobs:
+  ledger:
+    if: github.event_name == 'workflow_dispatch' || vars.ML_PICKS_ACTIVE == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v6
+      - uses: ./.github/actions/setup
+      - name: Copy yesterday's games into the ledger
+        env:
+          DRY: ${{ inputs.dry }}
+        run: |
+          ARGS=()
+          if [ "${DRY}" == "true" ]; then ARGS+=(--dry); fi
+          uv run --frozen python ml/ledger_job.py "${ARGS[@]}"
+
+  features:
+    needs: ledger
+    # A failed ledger job still publishes features over the history that
+    # exists (yesterday is picked up by the next night's 7-day lookback).
+    if: >-
+      always() &&
+      (github.event_name == 'workflow_dispatch' || vars.ML_PICKS_ACTIVE == 'true') &&
+      needs.ledger.result != 'cancelled' && needs.ledger.result != 'skipped'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v6
+      - uses: ./.github/actions/setup
+      - name: Publish the slate's features
+        env:
+          DATE: ${{ inputs.date }}
+          DRY: ${{ inputs.dry }}
+        run: |
+          ARGS=(--env prod)
+          if [ -n "${DATE}" ]; then ARGS+=(--date "${DATE}"); fi
+          if [ "${DRY}" == "true" ]; then ARGS+=(--dry); fi
+          uv run --with lightgbm==4.7.0 python ml/publish_daily_features.py "${ARGS[@]}"

@@ -19,9 +19,13 @@ contract, and its migrations stay in SmartScore.
 
 | Trigger | Runs |
 | --- | --- |
-| Nightly cron (09:30 UTC) | `ml/backfill_missing_days.py`, `ml/publish_daily_features.py` |
-| Per game: SmartScore's `MLPicksKick` Lambda sends `repository_dispatch` `ml-picks-game` | `ml/run_daily_picks.py` |
-| Manual `workflow_dispatch` | Either, for a chosen date |
+| Nightly cron, 09:30 UTC (`nightly.yml`) | **ledger** job: `ml/ledger_job.py` copies yesterday's games from SmartScore's `Lineups-Actual-prod` into the ledger. Then **features** job: `ml/publish_daily_features.py` publishes `ML-Daily-Features-prod` |
+| Per game: SmartScore's `MLPicksKick` Lambda sends `repository_dispatch` `ml-picks-game` (`ml-picks.yml`) | **picks** job: `ml/run_daily_picks.py`. If the slate has no features yet, the ledger and features steps run first |
+| Manual `workflow_dispatch` | Any of them, for a chosen date |
+
+SmartScore collects all game data from the NHL (box score lines, actual
+lineups, starting goalies) into `Lineups-Actual-prod`. This repo never calls
+the NHL API on a schedule; the ledger job only copies those rows.
 
 See [`ml/README.md`](ml/README.md) for which files are live and which are
 offline tools, and [`docs/ml-picks-runbook.md`](docs/ml-picks-runbook.md) for
@@ -35,7 +39,7 @@ make test      # pytest ml/tests
 make lint      # ruff via pre-commit
 ```
 
-The nightly job adds `lightgbm` with `uv run --with lightgbm==4.7.0`.
+The features and picks jobs add `lightgbm` with `uv run --with lightgbm==4.7.0`.
 
 ## Data
 
@@ -48,8 +52,8 @@ Everything lives in the SmartScore Supabase project, in the private
 | Model artifact | Storage, dated prefix (see the runbook) |
 | Raw NHL store, one gzipped SQL dump per season (about 150 MB total) | Storage `nhl/dumps/`, pulled by `make backtrack-load` |
 | Daily snapshots incl. projected lineups (forward lines F1-F4, defence pairs D1-D3, `pp_unit`) and the projected opposing goalie (`opp_goalie_*`) | Postgres `Player-Snapshots-prod`, written by SmartScore's pipeline |
-| Actual lineups and starting goalies (F1-F4, D1-D3, PP1/PP2 from NHL shift charts; box score starter flag) | Postgres `Lineups-Actual-prod`, written each morning by SmartScore's Backfill step (the source of truth) |
-| The same, mirrored for training | Ledger `player_snapshots_backtrack` lineup columns and `goalie_starts`, copied nightly by `actual_lineups_sync.py` |
+| Per-game box score lines (goals, shots, points, ice time, ...), actual lineups and starting goalies (F1-F4, D1-D3, PP1/PP2 from NHL shift charts; box score starter flag) | Postgres `Lineups-Actual-prod`, written each morning by SmartScore's Backfill step (the source of truth) |
+| The same, mirrored for training | Ledger `player_snapshots_backtrack` (raw game columns + lineup columns), `team_stats_backtrack`, `goalie_starts` and the date markers, copied nightly by `ml/ledger_sync.py` |
 
 Training uses the regular starter (most games played) as the opposing goalie
 by default, which is what the deployed model was trained on. Pass
@@ -63,7 +67,7 @@ beats the current model.
 SmartScore keeps running its own copy of this workflow until the switch, and
 stays as the fallback afterwards. The two must never both act (they share
 the ledger and the Picks `stat` column), so both copies check a repository
-variable, `ML_PICKS_ACTIVE`: this repo acts on the cron and kicks only when
+variable, `ML_PICKS_ACTIVE`: this repo acts on the cron and kicks (both workflows) only when
 it is `true`, SmartScore unless it is `false`. SmartScore's `MLPicksKick`
 sends every kick to both repos. Manual runs are never gated.
 
