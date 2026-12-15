@@ -202,6 +202,9 @@ PICK_FILE_COLUMNS = [
 ]
 
 
+GOALIE_STARTS_TABLE = "Goalie-Starts-prod"
+
+
 def player_table(env):
     return f"Player-Snapshots-backtrack-{env}"
 
@@ -292,6 +295,22 @@ def load_frames(env, refresh=False):
     return players, teams, goalies
 
 
+def load_starters():
+    """The goalie_starts ledger (date, team_abbrev, player_id, started) the
+    nightly backfill writes from the box score's starter flag. Only the
+    sqlite ledger carries it; any other backend yields an empty frame, so
+    build_frame falls back to the most-games-played proxy everywhere."""
+    columns = ["date", "team_abbrev", "player_id", "started"]
+    if ml_history_store.backend() != "sqlite":
+        print("goalie starters: the sqlite ledger is not selected - using the regular-starter proxy", flush=True)
+        return pd.DataFrame(columns=columns)
+    frame = ml_history_store.fetch_window(
+        GOALIE_STARTS_TABLE, columns=columns, lo="0000-01-01", hi="9999-12-31", order_cols=["date"]
+    )
+    print(f"goalie starters: {int((frame['started'] == 1).sum()):,} recorded starts", flush=True)
+    return frame
+
+
 def club_map():
     """(date, player_id) -> club, opponent, game_id, season, from the raw store.
 
@@ -312,8 +331,37 @@ def club_map():
     return frame
 
 
-def build_frame(players, teams, goalies, source="sqlite"):
-    """Join the three Supabase tables into one row per player per game."""
+GOALIE_COLUMNS = ["date", "team_abbrev", "gaa", "save_pct", "record", "shutouts", "games_played"]
+
+
+def opposing_goalie_rows(goalies, starters=None):
+    """One goalie row per (date, team_abbrev).
+
+    Default: the row with the most games played (the regular starter), the
+    proxy every deployed model was trained on. With ``starters`` (opt-in),
+    the goalie the box score says actually started wins wherever the ledger
+    recorded one."""
+    has_ids = "player_id" in goalies.columns
+    rows = goalies[[*GOALIE_COLUMNS, "player_id"] if has_ids else GOALIE_COLUMNS].assign(_started=0)
+    if starters is not None and len(starters) and has_ids:
+        started = starters.loc[starters["started"] == 1, ["date", "team_abbrev", "player_id"]].copy()
+        started["date"] = started["date"].astype(str)
+        started["player_id"] = started["player_id"].astype(int)
+        started = started.drop_duplicates().assign(_actual=1)
+        rows = rows.assign(date=rows["date"].astype(str), player_id=rows["player_id"].astype(int)).merge(
+            started, on=["date", "team_abbrev", "player_id"], how="left"
+        )
+        rows["_started"] = rows.pop("_actual").fillna(0).astype(int)
+    rows = rows.sort_values(["_started", "games_played"], kind="stable")
+    return rows.drop_duplicates(["date", "team_abbrev"], keep="last")[GOALIE_COLUMNS]
+
+
+def build_frame(players, teams, goalies, source="sqlite", starters=None):
+    """Join the three Supabase tables into one row per player per game.
+
+    ``starters`` (load_starters' frame, opt-in) picks the goalie who actually
+    started over the most-games-played proxy wherever the ledger recorded
+    one; team-dates it does not cover keep the proxy."""
     if source not in FRAME_SOURCES:
         raise ValueError(f"unknown frame source: {source}")
     players = players.copy()
@@ -371,10 +419,7 @@ def build_frame(players, teams, goalies, source="sqlite"):
     # Opposing goalie. A club plays once a date, so (date, opponent) is one
     # game; substitutions can still put two rows on one (date, team) - keep the
     # most experienced ledger, the regular starter's row.
-    goalie_rows = goalies[["date", "team_abbrev", "gaa", "save_pct", "record", "shutouts", "games_played"]].sort_values(
-        "games_played"
-    )
-    goalie_rows = goalie_rows.drop_duplicates(["date", "team_abbrev"], keep="last")
+    goalie_rows = opposing_goalie_rows(goalies, starters)
     joined = joined.merge(
         goalie_rows.rename(columns={"team_abbrev": "opp"}),
         on=["date", "opp"],
@@ -1200,6 +1245,13 @@ def main():
         help="lineup block: none (default), projected method b, or oracle (actual same-game units, upper bound only).",
     )
     parser.add_argument(
+        "--goalie",
+        choices=["regular", "actual"],
+        default="regular",
+        help="opposing goalie per team-date: regular (default; most games played) or actual "
+        "(the recorded starter from goalie_starts where the ledger has one, regular otherwise).",
+    )
+    parser.add_argument(
         "--ranker",
         choices=["none", "lambdarank"],
         default="none",
@@ -1226,7 +1278,8 @@ def main():
     DATASET_FEATURES = NUMERIC_FEATURES + CATEGORICAL_FEATURES
 
     players, teams, goalies = load_frames(args.env, refresh=args.refresh)
-    frame = build_frame(players, teams, goalies, source=args.source)
+    starters = load_starters() if args.goalie == "actual" else None
+    frame = build_frame(players, teams, goalies, source=args.source, starters=starters)
     frame = add_derived(frame, teams, source=args.source)
 
     cover = {

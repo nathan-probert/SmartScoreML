@@ -168,8 +168,13 @@ def materialize(season_files, out_path):
         con.executescript(SCHEMA)
         for season, path in sorted(season_files.items()):
             con.execute("ATTACH DATABASE ? AS season_db", (str(path),))
+            present = {row[0] for row in con.execute("SELECT name FROM season_db.sqlite_master WHERE type = 'table'")}
             for table in LEDGER_TABLES:
                 local = TABLE_MAP[table]
+                if local not in present:
+                    # A season file pushed before this table existed: the
+                    # working db keeps the (empty) table from SCHEMA.
+                    continue
                 con.execute(f'INSERT OR REPLACE INTO "{local}" SELECT * FROM season_db."{local}"')
             con.commit()  # ATTACH/DETACH cannot run inside a transaction
             con.execute("DETACH DATABASE season_db")
@@ -274,6 +279,8 @@ def seed(working_db=None):
     working_db = Path(working_db or default_working_db())
     os.environ["ML_HISTORY_DB"] = str(working_db)
     for table in LEDGER_TABLES:
+        if table in ml_history_store.SQLITE_ONLY_TABLES:
+            continue
         n = ml_history_store.bootstrap(table, delay=0.02)
         print(f"  bootstrapped {table}: {n:,} rows", flush=True)
     pushed = push(working_db)

@@ -47,7 +47,16 @@ Everything lives in the SmartScore Supabase project, in the private
 | ML ledger, one gzipped SQLite file per season | Storage `ml/ledger/` |
 | Model artifact | Storage, dated prefix (see the runbook) |
 | Raw NHL store, one gzipped SQL dump per season (about 150 MB total) | Storage `nhl/dumps/`, pulled by `make backtrack-load` |
-| Daily snapshots incl. projected lineups (`lineup_unit`, `lineup_position_group`, `pp_unit`, `lineup_status`) | Postgres `Player-Snapshots-prod`, written by SmartScore's pipeline |
+| Daily snapshots incl. projected lineups (forward lines F1-F4, defence pairs D1-D3, `pp_unit`) and the projected opposing goalie (`opp_goalie_*`) | Postgres `Player-Snapshots-prod`, written by SmartScore's pipeline |
+| Actual lineups and starting goalies (F1-F4, D1-D3, PP1/PP2 from NHL shift charts; box score starter flag) | Postgres `Lineups-Actual-prod`, written each morning by SmartScore's Backfill step (the source of truth) |
+| The same, mirrored for training | Ledger `player_snapshots_backtrack` lineup columns and `goalie_starts`, copied nightly by `actual_lineups_sync.py` |
+
+Training uses the regular starter (most games played) as the opposing goalie
+by default, which is what the deployed model was trained on. Pass
+`--goalie actual` to `model.py` or `train_export.py` to use the recorded
+starter instead wherever the ledger has one. `--lineup oracle|projected`
+does the same for skater lines. Neither is on in production until a retrain
+beats the current model.
 
 ## Cutover
 
