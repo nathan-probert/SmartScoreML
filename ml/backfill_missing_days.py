@@ -56,6 +56,13 @@ step too, where the per-date markers make the second call a no-op skip):
              season column and never have (run_daily_picks derives the
              season label from the date at recompute time), so a season
              key would be an unmapped-column PostgREST 400 (PGRST204).
+       * the game's ACTUAL lineups follow the raw rows: one shift-chart
+         request per game (cache dropped first, like the box score) is
+         reconstructed into F1-F4 / D1-D3 / PP1-PP2 and topped up onto the
+         lineup columns (lineup_status ACTUAL); both teams' goalies, with
+         the box score's starter flag, go to goalie_starts (sqlite ledger
+         only). A missing shift chart costs only that game's lineups, never
+         the date;
        * a per-date marker row is written AFTER the upserts land - a date
          whose games were not all final, or whose writes failed, stays
          UNMARKED and is retried by a later pass; a marked date costs the
@@ -96,8 +103,9 @@ sys.path.insert(1, str(_here.parent))
 
 import ml_history_store  # noqa: E402
 import nhl_client  # noqa: E402
+from lineup_reconstruct import reconstruct_game  # noqa: E402
 from ml_config import SUPABASE_ADMIN_CLIENT  # noqa: E402
-from nhl_client import CACHE_DIR, fetch_boxscore, fetch_schedule  # noqa: E402
+from nhl_client import CACHE_DIR, fetch_boxscore, fetch_schedule, fetch_shiftcharts  # noqa: E402
 
 # The only game states this backfill will fetch a box score for. FINAL and OFF
 # both mean completed (nhl_client.season_games lines 221-222); anything else -
@@ -127,6 +135,15 @@ MARKER_TABLE_PREFIX = "Player-Game-Raw-Markers-"
 # and the Picks table stay env-resolved (neither is touched here).
 SHARED_HISTORY_LEDGER = "Player-Snapshots-backtrack-prod"
 SHARED_HISTORY_MARKERS = f"{MARKER_TABLE_PREFIX}prod"
+
+# What actually happened, for training (the morning pipeline stores the
+# PROJECTION on the live snapshot; these are the answers it is graded and
+# trained against). Skater lines/pairs/PP units come from the shift chart via
+# lineup_reconstruct and land on the ledger's existing lineup columns with
+# lineup_status ACTUAL; goalie starters come from the box score into the
+# SQLite-only goalie_starts table.
+LINEUP_COLUMNS = ("lineup_unit", "lineup_position_group", "pp_unit", "lineup_status")
+GOALIE_STARTS_TABLE = "Goalie-Starts-prod"
 
 _RAW_SCHEMA_PROBE: dict[str, bool] = {}
 
@@ -393,6 +410,110 @@ def _fetch_boxscore_fresh(game_id, delay_seconds=None, dry=False, started_utc=No
     return fetch_boxscore(game_id, **kwargs)
 
 
+def _fetch_shiftcharts_fresh(game_id, delay_seconds=None, dry=False):
+    """fetch_shiftcharts with the same cached-LIVE override as the box score:
+    a shift chart cached mid-game would otherwise be served forever, so the
+    real pass drops the cache file first (a dry pass reads whatever is
+    there)."""
+    path = Path(CACHE_DIR) / f"shiftcharts-{game_id}.json"
+    if not dry and path.exists():
+        try:
+            path.unlink()
+        except OSError:
+            print(f"WARNING: could not remove stale shift-chart cache {path.name}; fetching anyway", flush=True)
+    kwargs = {} if delay_seconds is None else {"delay_seconds": delay_seconds}
+    return fetch_shiftcharts(game_id, **kwargs)
+
+
+def _lineup_rows(day, records, shifts):
+    """Actual skater deployment for one game as ledger top-up rows.
+
+    Each row is (date, player_id) plus the four lineup columns, so the upsert
+    touches nothing else on the row. Skaters the reconstruction could not
+    place (no shifts) are left out rather than written as NULLs. An empty
+    shift chart (the feed has none for the game yet) yields no rows."""
+    if not shifts:
+        return []
+    positions = {int(r["player_id"]): r.get("position") for r in records if r.get("player_id") is not None}
+    skaters = {pid for pid, position in positions.items() if position != "G"}
+    assignments = reconstruct_game(shifts, positions)
+    rows = []
+    for raw_id, entry in assignments.items():
+        player_id = int(raw_id)
+        if player_id not in skaters:
+            continue
+        rows.append({"date": day, "player_id": player_id, **{col: entry.get(col) for col in LINEUP_COLUMNS}})
+    return rows
+
+
+def _goalie_start_rows(game, records):
+    """One goalie_starts row per goalie who appeared in the game.
+
+    ``started`` is the box score's starter flag. When a payload carries no
+    flag at all for a team, the goalie with the most ice time stands in as
+    the starter (an early hook is the rare case that heuristic misses, which
+    is why the flag wins whenever it is present)."""
+    home = (game.get("homeTeam") or {}).get("abbrev") or game.get("home")
+    away = (game.get("awayTeam") or {}).get("abbrev") or game.get("away")
+    day = game.get("gameDate") or game.get("date")
+    goalies = [r for r in records if r.get("position") == "G" and r.get("player_id") is not None]
+    by_team: dict = {}
+    for record in goalies:
+        by_team.setdefault(record.get("team_abbrev"), []).append(record)
+    rows = []
+    for team, team_goalies in by_team.items():
+        flagged = any(r.get("starter") is not None for r in team_goalies)
+        top_toi = max(team_goalies, key=lambda r: _toi_minutes(r.get("toi")) or 0.0)
+        for record in team_goalies:
+            started = bool(record.get("starter")) if flagged else record is top_toi
+            rows.append(
+                {
+                    "date": record.get("game_date") or day,
+                    "game_id": int(record.get("game_id") or game["id"]),
+                    "player_id": int(record["player_id"]),
+                    "team_abbrev": team,
+                    "opponent_abbrev": away if team == home else (home if team == away else None),
+                    "name": record.get("name"),
+                    "started": 1 if started else 0,
+                    "toi_min": _toi_minutes(record.get("toi")),
+                }
+            )
+    return rows
+
+
+def _record_actual_lineups(table, game, day, records, delay_seconds=None, dry=False):
+    """Write one game's actual skater lineups and goalie starters.
+
+    Runs after the raw rows land (so every skater row exists to top up).
+    Never fails the date: the raw block is what the picks pass needs, and a
+    shift chart the feed has not published yet only costs that game's
+    lineups. Returns (lineup_rows, goalie_rows) written (or that a dry run
+    would write)."""
+    try:
+        shifts = _fetch_shiftcharts_fresh(game["id"], delay_seconds=delay_seconds, dry=dry)
+        lineup_rows = _lineup_rows(day, records, shifts)
+    except Exception as exc:  # noqa: BLE001 - lineups are best-effort, see docstring
+        print(
+            f"WARNING: game {game['id']}: actual lineups not recorded ({type(exc).__name__}: {str(exc)[:200]})",
+            flush=True,
+        )
+        lineup_rows = []
+    if not lineup_rows:
+        print(f"{day}: game {game['id']} has no shift chart yet - actual lineups not recorded", flush=True)
+    goalie_rows = _goalie_start_rows(game, records)
+    if dry:
+        return len(lineup_rows), len(goalie_rows)
+    written_lineups = _upsert_rows(table, lineup_rows)
+    written_goalies = 0
+    if goalie_rows:
+        if ml_history_store.backend() == "sqlite":
+            written_goalies = ml_history_store.upsert_rows(GOALIE_STARTS_TABLE, goalie_rows)
+        else:
+            # goalie_starts lives only in the Storage ledger (no Supabase twin).
+            print(f"{day}: goalie starters are recorded on the sqlite ledger backend only - skipped", flush=True)
+    return written_lineups, written_goalies
+
+
 def _start_plus_hours(start_utc, hours):
     """A UTC ISO start stamp + ``hours``, as an aware datetime (the same
     parsing run_daily_picks._start_plus_hours runs)."""
@@ -446,6 +567,8 @@ def backfill(env, through_date=None, dry=False, delay_seconds=None):
             "skipped": [],
             "failed_days": [],
             "pending": [],
+            "lineups": 0,
+            "goalie_starts": 0,
         }
     latest = latest_published_date(env)
     if latest is None:
@@ -472,6 +595,8 @@ def backfill(env, through_date=None, dry=False, delay_seconds=None):
         "skipped": [],
         "failed_days": [],
         "pending": [],
+        "lineups": 0,
+        "goalie_starts": 0,
     }
     if latest >= through:
         summary["status"] = "up-to-date"
@@ -532,6 +657,8 @@ def backfill(env, through_date=None, dry=False, delay_seconds=None):
                         flush=True,
                     )
                     day_written += len(update_rows)
+                    lineups, goalies = _record_actual_lineups(table, game, day, records, delay_seconds=delay, dry=True)
+                    print(f"{day}: game {game['id']} dry-read {lineups} lineup row(s), {goalies} goalie row(s)")
                     continue
                 existing = existing_player_keys(table, day)
                 create_lane = [row for row in create_rows if row["player_id"] not in existing]
@@ -540,6 +667,9 @@ def backfill(env, through_date=None, dry=False, delay_seconds=None):
                 game_written += _upsert_rows(table, create_lane)
                 day_written += game_written
                 day_created += len(create_lane)
+                lineups, goalies = _record_actual_lineups(table, game, day, records, delay_seconds=delay)
+                summary["lineups"] += lineups
+                summary["goalie_starts"] += goalies
                 if written_total // PROGRESS_EVERY < (written_total + game_written) // PROGRESS_EVERY:
                     print(f"progress: {written_total + game_written} rows upserted so far", flush=True)
                 written_total += game_written
@@ -575,7 +705,8 @@ def backfill(env, through_date=None, dry=False, delay_seconds=None):
         summary["status"] = "partial"
     print(
         f"backfill {'(dry)' if dry else ''}: {summary['games']} game(s), {summary['rows']} player-game row(s) "
-        f"({summary['created']} created), status {summary['status']}"
+        f"({summary['created']} created), {summary['lineups']} actual lineup row(s), "
+        f"{summary['goalie_starts']} goalie start row(s), status {summary['status']}"
     )
     return summary
 

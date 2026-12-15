@@ -151,7 +151,8 @@ def load_frame(args):
         for column in frame.columns:
             if column in numeric and frame[column].dtype == object:
                 frame[column] = pd.to_numeric(frame[column], errors="coerce")
-    frame = model.build_frame(players, teams, goalies, source=args.source)
+    starters = model.load_starters() if args.goalie == "actual" else None
+    frame = model.build_frame(players, teams, goalies, source=args.source, starters=starters)
     frame = model.add_derived(frame, teams, source=args.source)
     frame = frame[frame["scored"].notna()].reset_index(drop=True)
     if args.through_date:
@@ -454,6 +455,13 @@ def main():
         choices=model.FRAME_SOURCES,
         default="sqlite",
         help="sqlite (default, local raw store) or supabase (published 16 columns)",
+    )
+    parser.add_argument(
+        "--goalie",
+        choices=["regular", "actual"],
+        default="regular",
+        help="opposing goalie in training rows: regular (default, what the deployed model was "
+        "trained on) or actual (recorded starters from goalie_starts where known)",
     )
     parser.add_argument(
         "--through-date", default=None, help="last training date YYYY-MM-DD (default: the store/cache's latest date)"

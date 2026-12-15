@@ -453,3 +453,43 @@ def test_features_rows_pages_past_the_1000_row_cap(monkeypatch):
     rows = rdp.features_rows("2026-11-21", player_ids=list(range(1000, 2127)))
     assert len(rows) == 1127  # the in_-filtered tail that the first page used to lose
     assert pager.calls[0] == (0, 999) and pager.calls[1] == (1000, 1999)
+
+
+@pytest.mark.usefixtures("store")
+def test_materialize_tolerates_season_files_older_than_a_table(tmp_path):
+    """A season file pushed before goalie_starts existed still merges; the
+    working db carries the new table, empty."""
+    old = tmp_path / "20242025.sqlite"
+    con = sqlite3.connect(old)
+    con.executescript(mls.SCHEMA.split('CREATE TABLE IF NOT EXISTS "goalie_starts"')[0])
+    con.execute("INSERT INTO player_snapshots_backtrack (date, player_id, name) VALUES ('2024-11-01', 1, 'A')")
+    con.commit()
+    con.close()
+    merged = ml.materialize({"20242025": old}, tmp_path / "working.sqlite")
+    con = sqlite3.connect(merged)
+    assert con.execute("SELECT COUNT(*) FROM player_snapshots_backtrack").fetchone()[0] == 1
+    assert con.execute("SELECT COUNT(*) FROM goalie_starts").fetchone()[0] == 0
+    con.close()
+
+
+def test_opposing_goalie_prefers_recorded_starter_when_opted_in():
+    goalies = pd.DataFrame(
+        {
+            "date": ["2026-11-01", "2026-11-01", "2026-11-02", "2026-11-02"],
+            "team_abbrev": ["TOR", "TOR", "TOR", "TOR"],
+            "player_id": [30, 31, 30, 31],
+            "gaa": [2.5, 3.1, 2.5, 3.1],
+            "save_pct": [0.91, 0.89, 0.91, 0.89],
+            "record": ["5-2-1", "1-3-0", "5-2-1", "1-3-0"],
+            "shutouts": [1, 0, 1, 0],
+            "games_played": [8, 4, 8, 4],
+        }
+    )
+    starters = pd.DataFrame({"date": ["2026-11-01"], "team_abbrev": ["TOR"], "player_id": [31], "started": [1]})
+    regular = model.opposing_goalie_rows(goalies).set_index("date")
+    assert list(regular["gaa"]) == [2.5, 2.5]  # proxy: most games played
+    actual = model.opposing_goalie_rows(goalies, starters).set_index("date")
+    assert actual.loc["2026-11-01", "gaa"] == 3.1  # the backup who actually started
+    assert actual.loc["2026-11-02", "gaa"] == 2.5  # no record that day: proxy stands
+    # frames without goalie ids (the live publish path) keep the proxy
+    assert list(model.opposing_goalie_rows(goalies.drop(columns="player_id"), starters)["gaa"]) == [2.5, 2.5]

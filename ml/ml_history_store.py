@@ -82,7 +82,14 @@ TABLE_MAP = {
     "Team-Stats-backtrack-prod": "team_stats_backtrack",
     "Goalie-Snapshots-backtrack-prod": "goalie_snapshots_backtrack",
     "Player-Game-Raw-Markers-prod": "player_game_raw_markers",
+    "Goalie-Starts-prod": "goalie_starts",
 }
+
+# Ledger tables that never had a Supabase twin: they were born after the
+# backtrack family moved to Storage, so bootstrap/verify (which copy from
+# Supabase) skip them. Their name above is only the key the rest of the
+# family's API takes.
+SQLITE_ONLY_TABLES = frozenset({"Goalie-Starts-prod"})
 
 # Primary keys, copied from the migrations. The upsert ON CONFLICT clause
 # and the bootstrap idempotency both derive from these.
@@ -91,6 +98,7 @@ PRIMARY_KEYS = {
     "team_stats_backtrack": ("season", "team_abbrev", "game_id"),
     "goalie_snapshots_backtrack": ("season", "player_id", "date"),
     "player_game_raw_markers": ("date",),
+    "goalie_starts": ("game_id", "player_id"),
 }
 
 SCHEMA = """
@@ -179,6 +187,24 @@ CREATE TABLE IF NOT EXISTS "goalie_snapshots_backtrack" (
 );
 CREATE INDEX IF NOT EXISTS "goalie_snapshots_backtrack_date_idx"
     ON "goalie_snapshots_backtrack" ("date");
+
+-- One row per goalie who appeared in a completed game, written by the
+-- nightly backfill from the box score. started is the box score's own
+-- starter flag (1/0), the real-world answer the morning projection
+-- (opp_goalie_* on the live snapshot) is trained against.
+CREATE TABLE IF NOT EXISTS "goalie_starts" (
+    "date" TEXT NOT NULL,
+    "game_id" INTEGER NOT NULL,
+    "player_id" INTEGER NOT NULL,
+    "team_abbrev" TEXT,
+    "opponent_abbrev" TEXT,
+    "name" TEXT,
+    "started" INTEGER,
+    "toi_min" REAL,
+    CONSTRAINT "goalie_starts_pkey" PRIMARY KEY ("game_id", "player_id")
+);
+CREATE INDEX IF NOT EXISTS "goalie_starts_date_idx"
+    ON "goalie_starts" ("date");
 
 CREATE TABLE IF NOT EXISTS "player_game_raw_markers" (
     "date" TEXT NOT NULL,
@@ -560,7 +586,9 @@ def main(argv=None):
 
     if not args.bootstrap and not args.verify:
         parser.error("nothing to do - pass --bootstrap and/or --verify")
-    targets = [args.table] if args.table else sorted(TABLE_MAP)
+    targets = [args.table] if args.table else sorted(set(TABLE_MAP) - SQLITE_ONLY_TABLES)
+    if SQLITE_ONLY_TABLES.intersection(targets):
+        parser.error(f"{args.table} has no Supabase twin to bootstrap or verify against")
 
     ok = True
     if args.bootstrap:
