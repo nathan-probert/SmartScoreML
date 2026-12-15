@@ -61,6 +61,7 @@ _root = _here.parents[1]
 sys.path.insert(0, str(_here.parent))
 sys.path.insert(1, str(_here.parent))
 
+import actual_lineups_sync  # noqa: E402  (mirror SmartScore's Lineups-Actual into the ledger)
 import backfill_missing_days  # noqa: E402  (same directory: the gap-fill, run against the materialized ledger)
 import ml_history_store  # noqa: E402
 
@@ -296,6 +297,7 @@ def compute_features(on_date, env, dry=False):
                 flush=True,
             )
         topup_team_rows(yesterday)
+        actual_lineups_sync.sync(yesterday)
 
     clubs = slate_clubs(on_date)
     if not clubs:

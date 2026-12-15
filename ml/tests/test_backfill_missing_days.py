@@ -263,8 +263,6 @@ def wired(monkeypatch):
     monkeypatch.setattr(bf, "SUPABASE_ADMIN_CLIENT", fake_client)
     monkeypatch.setattr(bf, "fetch_schedule", lambda date, delay_seconds=None: fake_schedule())
     monkeypatch.setattr(bf, "fetch_boxscore", lambda game_id, delay_seconds=None, **_k: fake_boxscore_records())
-    # No shift chart by default: the raw-lane tests see exactly the raw writes.
-    monkeypatch.setattr(bf, "fetch_shiftcharts", lambda game_id, delay_seconds=None, **_k: [])
     return snapshots, markers
 
 
@@ -696,94 +694,3 @@ def _load_run_daily_picks():
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
     return mod
-
-
-# ------------------------------------------------------- actual lineups
-
-
-def _fake_assignments(shifts, positions):
-    """reconstruct_game stand-in: every skater on unit 1 of its group, the
-    goalie included in the input so the caller's own filter is exercised."""
-    return {
-        pid: {
-            "lineup_unit": ("D1" if pos == "D" else "F1"),
-            "lineup_position_group": ("D" if pos == "D" else "F"),
-            "pp_unit": "PP1" if pid == 1 else None,
-            "lineup_status": "ACTUAL",
-        }
-        for pid, pos in positions.items()
-    }
-
-
-def test_backfill_tops_up_actual_lineups_onto_skater_rows(wired, monkeypatch):
-    snapshots, _markers = wired
-    monkeypatch.setattr(bf, "fetch_shiftcharts", lambda game_id, delay_seconds=None, **_k: [{"playerId": 1}])
-    monkeypatch.setattr(bf, "reconstruct_game", _fake_assignments)
-    summary = bf.backfill("prod", through_date=DAY, dry=False)
-    lineup_keys = {"date", "player_id", *bf.LINEUP_COLUMNS}
-    lineup_rows = [row for batch in snapshots.upserts for row in batch if set(row) == lineup_keys]
-    by_player = {row["player_id"]: row for row in lineup_rows}
-    assert set(by_player) == {1, 2, 3}  # skaters only - the goalie never lands on the skater ledger
-    assert by_player[2]["lineup_unit"] == "D1" and by_player[2]["lineup_position_group"] == "D"
-    assert by_player[1]["pp_unit"] == "PP1"
-    assert {row["lineup_status"] for row in lineup_rows} == {"ACTUAL"}
-    assert summary["lineups"] == len(lineup_rows)
-    # the top-up never carries a published column (the sentinel survives)
-    assert all("r10_shots_pg" not in row for row in lineup_rows)
-
-
-def test_backfill_missing_shift_chart_never_fails_the_date(wired, monkeypatch):
-    _snapshots, markers = wired
-
-    def _boom(game_id, delay_seconds=None, **_k):
-        raise RuntimeError("shift feed down")
-
-    monkeypatch.setattr(bf, "fetch_shiftcharts", _boom)
-    summary = bf.backfill("prod", through_date=DAY, dry=False)
-    assert summary["failed_days"] == []
-    assert DAY in summary["backfilled"]
-    assert summary["lineups"] == 0
-
-
-def test_goalie_start_rows_use_the_starter_flag():
-    game = {"id": GAME_ID, "gameDate": DAY, "homeTeam": {"abbrev": "TOR"}, "awayTeam": {"abbrev": "MTL"}}
-    records = [
-        {"game_id": GAME_ID, "player_id": 30, "team_abbrev": "TOR", "position": "G", "toi": "12:00", "starter": True},
-        {"game_id": GAME_ID, "player_id": 31, "team_abbrev": "TOR", "position": "G", "toi": "48:00", "starter": False},
-        {"game_id": GAME_ID, "player_id": 40, "team_abbrev": "MTL", "position": "G", "toi": "60:00", "starter": None},
-        {"game_id": GAME_ID, "player_id": 41, "team_abbrev": "MTL", "position": "G", "toi": "00:00", "starter": None},
-        {"game_id": GAME_ID, "player_id": 1, "team_abbrev": "TOR", "position": "C", "toi": "18:00"},
-    ]
-    rows = {row["player_id"]: row for row in bf._goalie_start_rows(game, records)}
-    assert set(rows) == {30, 31, 40, 41}
-    # flag wins over ice time (the early hook case)
-    assert rows[30]["started"] == 1 and rows[31]["started"] == 0
-    # no flag in the payload: the most ice time stands in
-    assert rows[40]["started"] == 1 and rows[41]["started"] == 0
-    assert rows[30]["opponent_abbrev"] == "MTL" and rows[40]["opponent_abbrev"] == "TOR"
-    assert rows[31]["toi_min"] == 48.0
-
-
-def test_backfill_records_goalie_starts_on_the_sqlite_ledger(monkeypatch, tmp_path):
-    monkeypatch.setenv("ML_HISTORY_BACKEND", "sqlite")
-    monkeypatch.setenv("ML_HISTORY_DB", str(tmp_path / "ledger.sqlite"))
-    monkeypatch.delenv("ML_HISTORY_DUAL_WRITE", raising=False)
-    store = bf.ml_history_store
-    store.upsert_rows(bf.player_table("prod"), [{"date": DAY_BEFORE, "player_id": 1, "name": "p1"}])
-    monkeypatch.setattr(bf, "raw_columns_landed", lambda table: True)
-    monkeypatch.setattr(bf, "fetch_schedule", lambda date, delay_seconds=None: fake_schedule(states=("FINAL",)))
-    monkeypatch.setattr(bf, "fetch_boxscore", lambda game_id, delay_seconds=None, **_k: fake_boxscore_records())
-    monkeypatch.setattr(bf, "fetch_shiftcharts", lambda game_id, delay_seconds=None, **_k: [{"playerId": 1}])
-    monkeypatch.setattr(bf, "reconstruct_game", _fake_assignments)
-    summary = bf.backfill("prod", through_date=DAY, dry=False)
-    assert summary["goalie_starts"] == 1
-    with store.connect() as con:
-        goalie = dict(con.execute("SELECT * FROM goalie_starts").fetchone())
-        lineup = {
-            r["player_id"]: dict(r)
-            for r in con.execute(
-                "SELECT player_id, lineup_unit, lineup_status FROM player_snapshots_backtrack WHERE date = ?", (DAY,)
-            )
-        }
-    assert goalie["player_id"] == 99 and goalie["started"] == 1 and goalie["team_abbrev"] == "TOR"
-    assert lineup[2] == {"player_id": 2, "lineup_unit": "D1", "lineup_status": "ACTUAL"}

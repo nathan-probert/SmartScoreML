@@ -435,10 +435,6 @@ def fetch_boxscore(game_id, delay_seconds=DEFAULT_DELAY_SECONDS, cache_dir=CACHE
                         "plus_minus": player.get("plusMinus"),
                         "shifts": player.get("shifts"),
                         "power_play_goals": player.get("powerPlayGoals") or 0,
-                        # Goalies only: the box score's own flag for who was in
-                        # net at puck drop (None for skaters, and on payloads
-                        # that omit it).
-                        "starter": player.get("starter") if group == "goalies" else None,
                     }
                 )
 

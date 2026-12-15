@@ -48,8 +48,8 @@ Everything lives in the SmartScore Supabase project, in the private
 | Model artifact | Storage, dated prefix (see the runbook) |
 | Raw NHL store, one gzipped SQL dump per season (about 150 MB total) | Storage `nhl/dumps/`, pulled by `make backtrack-load` |
 | Daily snapshots incl. projected lineups (forward lines F1-F4, defence pairs D1-D3, `pp_unit`) and the projected opposing goalie (`opp_goalie_*`) | Postgres `Player-Snapshots-prod`, written by SmartScore's pipeline |
-| Actual lineups (F1-F4, D1-D3, PP1/PP2, `lineup_status` ACTUAL), rebuilt from NHL shift charts | Ledger `player_snapshots_backtrack`, written nightly by `backfill_missing_days.py` |
-| Actual starting goalies (box score starter flag, both teams) | Ledger `goalie_starts`, written nightly by `backfill_missing_days.py` |
+| Actual lineups and starting goalies (F1-F4, D1-D3, PP1/PP2 from NHL shift charts; box score starter flag) | Postgres `Lineups-Actual-prod`, written each morning by SmartScore's Backfill step (the source of truth) |
+| The same, mirrored for training | Ledger `player_snapshots_backtrack` lineup columns and `goalie_starts`, copied nightly by `actual_lineups_sync.py` |
 
 Training uses the regular starter (most games played) as the opposing goalie
 by default, which is what the deployed model was trained on. Pass
