@@ -107,11 +107,11 @@ CREATE TABLE IF NOT EXISTS "player_snapshots_backtrack" (
     "player_id" INTEGER NOT NULL,
     -- name is nullable HERE on purpose, unlike the Supabase migration's NOT
     -- NULL: SQLite checks NOT NULL during the INSERT stage, BEFORE the ON
-    -- CONFLICT target can reroute the row to DO UPDATE - so the backfill's
-    -- update lane (a top-up row carrying only the raw block, PK + 4 raw
-    -- columns) could never upsert. The create lane always carries name
-    -- (backfill_missing_days._record_rows), and no SET below ever touches
-    -- it, so a published name can never be nulled by a top-up.
+    -- CONFLICT target can reroute the row to DO UPDATE - so the ledger
+    -- sync's top-up rows (PK + raw block + lineup columns) could never
+    -- upsert. Created rows always carry name (ledger_sync.skater_rows), and
+    -- no SET below ever touches it, so a published name can never be
+    -- nulled by a top-up.
     "name" TEXT,
     "team_name" TEXT,
     "home" INTEGER,
@@ -189,7 +189,7 @@ CREATE INDEX IF NOT EXISTS "goalie_snapshots_backtrack_date_idx"
     ON "goalie_snapshots_backtrack" ("date");
 
 -- One row per goalie who appeared in a completed game, written by the
--- nightly backfill from the box score. started is the box score's own
+-- nightly ledger job from SmartScore's Lineups-Actual. started is the box score's own
 -- starter flag (1/0), the real-world answer the morning projection
 -- (opp_goalie_* on the live snapshot) is trained against.
 CREATE TABLE IF NOT EXISTS "goalie_starts" (

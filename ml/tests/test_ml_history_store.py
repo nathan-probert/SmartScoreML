@@ -226,27 +226,3 @@ def test_team_and_goalie_tables_have_their_own_pks(store):
     assert mls.count(TEAM_TABLE) == 1
     frame = mls.fetch_window(TEAM_TABLE, ["tgpg", "otga"], "2026-01-01", "2027-01-01", ["date"])
     assert float(frame.iloc[0]["tgpg"]) == 3.4
-
-
-# ------------------------------------------- backfill routing (integration)
-
-
-def test_backfill_routes_to_sqlite(store):
-    """The gap-fill helper's reads/writes honor the backend switch: with
-    ML_HISTORY_BACKEND=sqlite nothing touches the (mocked) Supabase client,
-    an un-bootstrapped store reads as the empty-ledger state (None), and
-    the raw-column probe is constant True."""
-    spec = importlib.util.spec_from_file_location("backfill_under_store", ROOT / "ml" / "backfill_missing_days.py")
-    bf = importlib.util.module_from_spec(spec)
-    sys.modules["backfill_under_store"] = bf
-    spec.loader.exec_module(bf)
-
-    fake_client = MagicMock(name="supabase_admin")
-    bf.SUPABASE_ADMIN_CLIENT = fake_client
-    try:
-        assert bf.latest_published_date("prod") is None  # empty local ledger, no Supabase read
-        assert bf.raw_columns_landed(bf.player_table("prod")) is True
-        assert bf.marked_dates("prod", "2026-10-01") == set()
-        fake_client.table.assert_not_called()
-    finally:
-        bf.SUPABASE_ADMIN_CLIENT = None

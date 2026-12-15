@@ -36,12 +36,10 @@ Owner rules this script implements (docs/ml-picks-runbook.md):
     rule; a lagging one of those prints
     the runbook's staleness warning, never an exit);
     a day the backfill has not covered yet costs a WARNING, not the run;
-  * STAGE B, the daily gap-fill, is the run's FIRST data step (only when NOT
-    dry): backfill_missing_days.backfill tops up every FINAL completed game
-    day after the table's latest published date (per-date marker rows make a
-    same-day re-run a no-op skip; a dry pass stays read-only and only lists
-    the missing days). A partial backfill failure is LOUD but never fatal -
-    the exact recompute proceeds over the history that exists;
+  * there is no gap-fill in this run: the nightly ledger job
+    (ledger_job.py) copies completed games from SmartScore's
+    Lineups-Actual-prod into the ledger, and the features job publishes
+    the rows this run reads;
   * when the LIVE snapshot itself has no rows for the pick date there is
     nothing to score: the run warns ("no picks computed: no live snapshot
     rows for <date>") and exits CLEANLY (status 0, no Picks write, no
@@ -722,8 +720,8 @@ def load_prediction_tables(source_env, on_date):
     features = features_rows(on_date, player_ids=pd.to_numeric(today["player_id"]).tolist())
     if features is None:
         raise RuntimeError(
-            f"{FEATURES_TABLE} has no rows for {on_date} - the nightly ledger job "
-            "(Actions -> ML Daily Picks -> nightly, publish_daily_features.py) has not published "
+            f"{FEATURES_TABLE} has no rows for {on_date} - the nightly features job "
+            "(Actions -> Nightly ledger and features, publish_daily_features.py) has not published "
             "this date's feature rows yet. The daily run no longer reads the backtrack family "
             "(docs/ml-ledger-runbook.md); run/repair the nightly job instead of looking for a "
             "Supabase ledger that was dropped at cutover."
@@ -1356,15 +1354,13 @@ def run(event=None, context=None):
         flush=True,
     )
 
-    # NO gap-fill here: the nightly ledger job owns it (publish_daily_
-    # features.py backfills the Storage ledger and publishes the feature
-    # rows this run reads). The backtrack family is Storage-side; the
-    # Postgres copies were dropped at cutover.
+    # NO gap-fill here: the nightly ledger job keeps the Storage ledger
+    # current and the features job publishes the rows this run reads. The
+    # backtrack family is Storage-side; the Postgres copies were dropped.
 
     # The LIVE read: Player-Snapshots-prod, HARD-PINNED (SOURCE_ENV); the
     # history reads route to the ONE shared -prod ledger (HISTORY_ENV +
-    # 027ef47's shared-ledger rule). The backfill keeps its own --env-arg
-    # call shape, but targets the shared ledger either way.
+    # 027ef47's shared-ledger rule).
     loaded = load_prediction_tables(SOURCE_ENV, on_date)
     if loaded is None:
         # CLEAN EXIT (owner rule): no LIVE snapshot rows for the pick date =

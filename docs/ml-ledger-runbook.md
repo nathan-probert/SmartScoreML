@@ -1,5 +1,22 @@
 # The ML ledger: per-season files in Storage, features in a small table
 
+> **Dec 2026 update: three jobs.** The old single nightly pass is split:
+>
+> 1. **ledger** (`nightly.yml`, `ml/ledger_job.py`): pull the ledger, copy
+>    the last 7 days of SmartScore's `Lineups-Actual-prod` into it
+>    (`ml/ledger_sync.py`: raw game columns + lineups onto
+>    `player_snapshots_backtrack`, team rows, `goalie_starts`, date
+>    markers), push. No NHL API calls: SmartScore's morning Backfill reads
+>    the box scores. Replaces `backfill_missing_days.py`,
+>    `actual_lineups_sync.py` and the team-row top-up.
+> 2. **features** (`nightly.yml`, `ml/publish_daily_features.py`): pull the
+>    ledger read-only, publish `ML-Daily-Features-prod`. Never writes the
+>    ledger.
+> 3. **picks** (`ml-picks.yml`): unchanged, minus its dead backfill step.
+>    Its self-heal gate runs 1 and 2 first when the slate has no features.
+>
+> Where the text below says "nightly job" or "backfill", read it as these.
+
 > What this is: the full backtrack history moves out of the Supabase
 > DATABASE (it was ~560 MB JSON-encoded against the free plan's 500 MB
 > cap) into per-season compressed SQLite files in Supabase STORAGE, and
@@ -31,28 +48,31 @@
 |---|---|
 | `ml_ledger.py` | the Storage ledger: `seed` (one-time Supabase→bucket copy), `pull` (bucket → materialized working SQLite), `push` (re-split + upload changed files), `verify`. Season split via `season_of` (the COVID-exception rule `run_daily_picks.season_label` delegates to). |
 | `ml_history_store.py` | the SQLite schema/upsert layer the ledger files are built on (schema mirrors the migrations; `ML_HISTORY_BACKEND=sqlite` routes the run's history reads at a local store). |
-| `publish_daily_features.py` | the nightly job's script: pull → backfill yesterday into the ledger → compute tomorrow's slate features (the run's OWN pipeline: `history_rows` → `shot_block_from_history` → `build_frame` → `add_history_features`, over the ledger) → upsert `ML-Daily-Features-prod` → push. |
+| `ledger_job.py` / `ledger_sync.py` | the ledger job: pull → copy the last 7 days of `Lineups-Actual-prod` into the ledger → push. |
+| `publish_daily_features.py` | the features job: pull (read-only) → compute the slate's features (the run's OWN pipeline: `history_rows` → `shot_block_from_history` → `build_frame` → `add_history_features`, over the ledger) → upsert `ML-Daily-Features-prod`. |
 | `ML-Daily-Features-{env}` | the small table: one row per likely slate player per date with the 20 history-derived features (14 shot/TOI + prev2/prev3 goals + games_since_goal + days_since_game + club/opp rest days) + club/opp/name (migration `20261118_add_ml_daily_features.sql`). |
 | `run_daily_picks.py` | TWO paths, chosen by data: features rows exist → read live snapshot + the small table ONLY; rows absent → the original full-ledger path (the transition fallback, until the first publish lands). |
 
 ## Flow
 
 ```
-nightly (GitHub Actions, 09:30 UTC / 04:30 ET, cron in ml-picks.yml):
-  Storage: ml/ledger/<season>.sqlite.gz (14 files, write-once for history)
+nightly (GitHub Actions, 09:30 UTC / 04:30 ET, nightly.yml):
+  ledger job:
+    Storage: ml/ledger/<season>.sqlite.gz (14 files, write-once for history)
     -> pull: materialize the working ledger (~183 MB SQLite on the runner)
-    -> backfill: yesterday's FINAL boxscores into the ledger
-    -> compute: tomorrow's slate features (exact shared pipeline)
-    -> publish: ML-Daily-Features-prod upsert (~700 rows)
+    -> sync: last 7 days of Lineups-Actual-prod (written by SmartScore)
     -> push: re-split; upload only the season files whose bytes changed
+  features job (after the ledger job):
+    -> pull (read-only) -> compute: tomorrow's slate features
+    -> publish: ML-Daily-Features-prod upsert (~700 rows)
 
 daily kicks (unchanged schedule, ~15/day):
   Player-Snapshots-prod (live) + ML-Daily-Features-prod (small)
     -> build_frame + add_projected_lineup_features + add_rank_features
     -> ensemble -> stat patch on Picks-{env}
 
-self-heal (ml-picks.yml's nightly gate step): a kick whose slate date has
-no ML-Daily-Features-prod rows runs the nightly pass FIRST for that date
+self-heal (ml-picks.yml's features gate step): a kick whose slate date has
+no ML-Daily-Features-prod rows runs the ledger and features steps FIRST for that date
 (one PostgREST read gates it), then picks - so a dropped cron (2026-12-01)
 no longer breaks a slate day. On a healthy day the gate skips in seconds.
 ```
@@ -104,7 +124,7 @@ no longer breaks a slate day. On a healthy day the gate skips in seconds.
 - The offline top-up tools (`publish_shot_cols.py`, `topup_raw_game_cols.py`,
   `reconstruct.py`, `local_store.py --publish*`) were the one-shot builders
   of the pre-cutover Supabase copies. They were removed in Dec 2026; the
-  ledger is maintained by the nightly backfill. Rebuilding the ledger from
+  ledger is maintained by the nightly ledger job. Rebuilding the ledger from
   the raw store (dumps) would need a new tool that writes the SQLite ledger.
 - The daily kicks' parity with the fallback path was validated live
   (2026-11-21 dry dispatch: full features-path run, 3 picks assembled).

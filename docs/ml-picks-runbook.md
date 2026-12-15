@@ -1,5 +1,12 @@
 # ML picks runbook (scheduled GitHub Actions; MLPicks Lambda retired)
 
+> **Dec 2026:** the picks job's "Backfill missing days" step and
+> `backfill_missing_days.py` are gone. Game results now come from
+> SmartScore's `Lineups-Actual-prod`, copied into the ledger by the nightly
+> ledger job (`nightly.yml`, `ml/ledger_job.py`); see
+> `docs/ml-ledger-runbook.md`. Sections below that describe the gap-fill,
+> its markers or `topup_raw_game_cols.py` are history.
+
 Replaces the retired `docs/aws-predict-lambda-runbook.md`. Authored against
 `branch feat/final-clean` and verified against
 `ml/run_daily_picks.py` (the former Lambda

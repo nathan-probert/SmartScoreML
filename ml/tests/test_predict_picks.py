@@ -367,9 +367,6 @@ def prediction_tables(monkeypatch):
     fake_client.table.side_effect = _table
     fake_client.picks_table = picks_table
     monkeypatch.setattr("run_daily_picks.SUPABASE_ADMIN_CLIENT", fake_client)
-    # the gap-fill helper shares the admin client; patch it too so a run()'s
-    # first-step invocation (and the dry witness) never leaves the fakes.
-    monkeypatch.setattr("backfill_missing_days.SUPABASE_ADMIN_CLIENT", fake_client)
 
     # CUTOVER: the run reads ML-Daily-Features (the nightly publisher's
     # output), not the backtrack tables - stub the probe with published

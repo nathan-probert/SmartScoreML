@@ -5,8 +5,8 @@ UTILITY only (make backtrack-refresh).
 WHY (kept, narrowed)
 ---
 Since the stage-2 per-game raw columns landed (20261027 migration), the
-picks pass reads Supabase alone: the daily gap-fill is
-backfill_missing_days.py (bounded, FINAL-only, no local store) and
+picks pass reads Supabase alone: the nightly ledger job copies completed
+games from SmartScore's Lineups-Actual-prod (ledger_job.py) and
 run_daily_picks recomputes the rolling/career block exactly from the
 published record. This chain is retired from .github/workflows/ml-picks.yml
 and survives only for local store maintenance on the owner box:

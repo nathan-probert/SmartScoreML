@@ -12,23 +12,19 @@ else it reads comes from the live snapshot or is computed at predict time.
 Those 20 columns cannot be computed on the Actions runner against PostgREST
 (career-long features need the whole ledger) - but they CAN be computed
 there against the LEDGER FILE, which is only ~130 MB materialized. So the
-nightly job runs THIS script:
+features job runs THIS script, right after the ledger job
+(ledger_job.py) has copied yesterday's games into the ledger:
 
-    1. pull  - download the per-season ledger files, materialize one
-               working SQLite database (ml_ledger.pull);
-    2. backfill - yesterday's completed games' per-game raw stats go into
-               the working ledger (backfill_missing_days.backfill, the
-               sqlite backend - the SAME helper the old run used, pointed
-               at the local file instead of PostgREST);
-    3. compute - for tomorrow's slate (the NHL schedule), the EXACT frame
-               pipeline the daily run runs - build_frame + add_derived over
-               the full history plus ONE synthetic pre-game row per player -
-               sliced to the 20 history-derived columns;
-    4. publish - upsert those rows to ML-Daily-Features-prod (one row per
-               likely slate player, ~600-800 rows; a season is megabytes);
-    5. push   - re-split the working ledger into per-season files and
-               upload the ones whose bytes changed (gzip is deterministic:
-               historical seasons re-compress identical and are skipped).
+    1. pull    - download the per-season ledger files, materialize one
+                 working SQLite database (ml_ledger.pull), read-only;
+    2. compute - for the slate (the NHL schedule), the EXACT frame pipeline
+                 the daily run runs - build_frame + add_derived over the
+                 full history plus ONE synthetic pre-game row per player -
+                 sliced to the 20 history-derived columns;
+    3. publish - upsert those rows to ML-Daily-Features-prod (one row per
+                 likely slate player, ~600-800 rows).
+
+This job never writes the ledger; collecting game data is the ledger job's.
 
 The daily run then reads live snapshot + ML-Daily-Features and touches NO
 big table. If this script did not run (or failed), the run warns and falls
@@ -43,7 +39,7 @@ input the run's morning path gets from the live snapshot instead.
 Usage (the nightly job)::
 
     uv run python ml/publish_daily_features.py --env prod
-    uv run python ml/publish_daily_features.py --dry   # read-only: no writes at all
+    uv run python ml/publish_daily_features.py --dry   # no feature publish
 """
 
 import argparse
@@ -61,13 +57,7 @@ _root = _here.parents[1]
 sys.path.insert(0, str(_here.parent))
 sys.path.insert(1, str(_here.parent))
 
-import actual_lineups_sync  # noqa: E402  (mirror SmartScore's Lineups-Actual into the ledger)
-import backfill_missing_days  # noqa: E402  (same directory: the gap-fill, run against the materialized ledger)
 import ml_history_store  # noqa: E402
-
-# The team table the rest-day top-up writes (the Supabase name - on the
-# sqlite backend ml_history_store maps it to the local twin).
-LEDGER_TEAM_TABLE = "Team-Stats-backtrack-prod"
 import ml_ledger  # noqa: E402
 import model  # noqa: E402
 import nhl_client  # noqa: E402
@@ -213,91 +203,11 @@ def synthetic_team_rows(clubs, on_date):
     )
 
 
-def topup_team_rows(through_date):
-    """Append one Team-Stats row per club per FINAL game date the team
-    table has not covered yet, up through ``through_date``.
-
-    WHY: the team table stopped receiving rows when the backtrack publish
-    chain went dormant (last row 2026-10-24) - the daily kicks' backfill
-    writes player rows only. add_derived's club_rest_days / opp_rest_days
-    read (date, team_abbrev) pairs, so a stale table made every rest-day
-    feature ~30 for EVERYONE (both paths, since 2026-10-25).
-
-    The rates (tgpg/otga/otshga) stay NULL on purpose: nothing reads them
-    from these rows (the live snapshot carries today's rates), and
-    computing season-to-date team rates would need a full goals-ledger
-    rebuild. Rest days need only the schedule identity.
-
-    Idempotent by PK (season, team_abbrev, game_id); FINAL-state games
-    only, same guard as the player backfill."""
-    latest = ml_history_store.latest_date(LEDGER_TEAM_TABLE)
-    if latest is None:
-        print("WARNING: the team table is empty - skipping the team-row top-up", flush=True)
-        return
-    if latest >= through_date:
-        return
-    import backfill_missing_days as _bf  # noqa: PLC0415  (TERMINAL_GAME_STATES guard)
-
-    day = datetime.date.fromisoformat(latest) + datetime.timedelta(days=1)
-    final = datetime.date.fromisoformat(through_date)
-    written = 0
-    while day <= final:
-        date_str = day.isoformat()
-        payload = nhl_client.fetch_schedule(date_str)
-        rows = []
-        for week in payload.get("gameWeek") or []:
-            if week.get("date") != date_str:
-                continue
-            for game in week.get("games") or []:
-                if game.get("gameType") not in (nhl_client.REGULAR_SEASON, nhl_client.PLAYOFFS):
-                    continue
-                if str(game.get("gameState", "")).upper() not in _bf.TERMINAL_GAME_STATES:
-                    continue
-                home = (game.get("homeTeam") or {}).get("abbrev")
-                away = (game.get("awayTeam") or {}).get("abbrev")
-                if not home or not away or not game.get("id"):
-                    continue
-                season = ml_ledger.season_of(date_str)
-                for club in (home, away):
-                    rows.append(
-                        {
-                            "season": season,
-                            "team_abbrev": club,
-                            "team_name": (game.get("homeTeam") if club == home else game.get("awayTeam"))
-                            .get("placeName", {})
-                            .get("default"),
-                            "date": date_str,
-                            "game_id": int(game["id"]),
-                            "tgpg": None,
-                            "otga": None,
-                            "otshga": None,
-                        }
-                    )
-        if rows:
-            written += ml_history_store.upsert_rows(LEDGER_TEAM_TABLE, rows)
-        day += datetime.timedelta(days=1)
-    if written:
-        print(f"team-row top-up: {written} row(s) appended through {through_date}", flush=True)
-
-
 def compute_features(on_date, env, dry=False):
-    """Steps 2-3: backfill + the exact frame pipeline over the working
-    ledger. Returns the published-shape frame (or, when the slate is
-    empty, None)."""
-    yesterday = (datetime.date.fromisoformat(on_date) - datetime.timedelta(days=1)).isoformat()
-    if dry:
-        latest = backfill_missing_days.latest_published_date(env)
-        print(f"dry: ledger's latest published date is {latest} (no backfill writes in --dry)", flush=True)
-    else:
-        summary = backfill_missing_days.backfill(env, through_date=yesterday)
-        if summary.get("failed_days"):
-            print(
-                f"WARNING: the backfill could not complete {summary['failed_days']} game day(s) - the "
-                "features below are computed over the history that exists (the run's own doctrine)",
-                flush=True,
-            )
-        topup_team_rows(yesterday)
-        actual_lineups_sync.sync(yesterday)
+    """The exact frame pipeline over the working ledger. Returns the
+    published-shape frame (or, when the slate is empty, None)."""
+    latest = ml_history_store.latest_date(LEDGER_PLAYER_TABLE)
+    print(f"ledger's latest game date is {latest}", flush=True)
 
     clubs = slate_clubs(on_date)
     if not clubs:
@@ -369,34 +279,23 @@ def run(event=None):
     env = os.environ.get("ENV", "prod")
     on_date = str(event.get("date") or next_slate_date())
     dry = bool(event.get("dry"))
-    # THIS process reads/writes the materialized ledger - force the sqlite
+    # THIS process reads the materialized ledger - force the sqlite
     # backend explicitly (the workflow env may not carry it, and the
-    # supabase default would route the backfill at the dropped tables).
+    # supabase default would route the reads at the dropped tables).
     os.environ["ML_HISTORY_BACKEND"] = "sqlite"
     print(
         f"publish_daily_features: date={on_date} env={env} table={FEATURES_TABLE} "
-        f"ledger={'read-only' if dry else 'pull+backfill+push'}",
+        f"publish={'no (dry)' if dry else 'yes'}",
         flush=True,
     )
 
-    if not dry:
-        working = ml_ledger.pull()
-        os.environ["ML_HISTORY_DB"] = str(working)
-        print(f"ledger materialized -> {working}", flush=True)
-    else:
-        # dry stays read-only against REMOTE systems; materializing the
-        # ledger locally is how it reads, same as the real pass.
-        working = ml_ledger.pull()
-        os.environ["ML_HISTORY_DB"] = str(working)
-        print(f"dry: ledger materialized (local only) -> {working}", flush=True)
+    working = ml_ledger.pull()
+    os.environ["ML_HISTORY_DB"] = str(working)
+    print(f"ledger materialized (read-only) -> {working}", flush=True)
 
     published = compute_features(on_date, env, dry=dry)
     if not dry and published is not None:
         publish_features(published, on_date)
-    if not dry:
-        pushed = ml_ledger.push()
-        changed = [season for season, (status, _) in pushed.items() if status == "uploaded"]
-        print(f"ledger push: {len(changed)} season file(s) changed: {changed}", flush=True)
     return {"statusCode": 200, "date": on_date, "dry": dry, "published": 0 if published is None else len(published)}
 
 
@@ -515,7 +414,7 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--date", default=None, help="slate date YYYY-MM-DD (default: tomorrow in ET)")
     parser.add_argument("--env", default=os.environ.get("ENV", "prod"), choices=["dev", "prod"])
-    parser.add_argument("--dry", action="store_true", help="read-only: no ledger writes, no feature publish")
+    parser.add_argument("--dry", action="store_true", help="compute only: no feature publish")
     args = parser.parse_args(argv)
     event = {}
     if args.date:
