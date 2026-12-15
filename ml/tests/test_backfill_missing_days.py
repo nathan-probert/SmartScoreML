@@ -496,7 +496,7 @@ def test_backfill_dev_run_targets_the_shared_ledger(wired, capsys):
 
 def test_backfill_empty_shared_ledger_fails_loud_bootstrap(monkeypatch):
     """(d) The ONE remaining fail-loud gate: a genuinely EMPTY shared ledger
-    names the bootstrap chain (make backtrack-publish ENV=prod) - a
+    names the Storage ledger pull (ml_ledger.py pull) - a
     DIFFERENT, clearer message than the removed publish-era wall, and never
     the deleted-dev-shell routing ('...-backtrack-dev' / 'run the
     publish/backfill chain first')."""
@@ -523,7 +523,7 @@ def test_backfill_empty_shared_ledger_fails_loud_bootstrap(monkeypatch):
     monkeypatch.setattr(bf, "_RAW_SCHEMA_PROBE", {})  # probe succeeds: columns landed
     with pytest.raises(
         RuntimeError,
-        match="shared history ledger.*make backtrack-publish ENV=prod.*never bootstraps",
+        match="shared history ledger.*ml_ledger.py pull.*never bootstraps",
     ) as raised:
         bf.backfill("dev", through_date=DAY, dry=False)
     message = str(raised.value)

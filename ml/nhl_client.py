@@ -348,7 +348,7 @@ def fetch_boxscore(game_id, delay_seconds=DEFAULT_DELAY_SECONDS, cache_dir=CACHE
     Note what is NOT here: shorthanded goals, OT goals, game-winning goals and
     power-play points are absent from this payload, though the per-player game log
     has all four. So the boxscore establishes *who played* and *for whom*, while
-    the game log supplies the full stat set. See reconstruct.py.
+    the game log supplies the full stat set (merged in local_store).
     """
     path = Path(cache_dir) / f"boxscore-{game_id}.json"
 

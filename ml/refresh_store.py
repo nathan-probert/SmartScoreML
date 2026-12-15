@@ -26,8 +26,7 @@ Usage::
     uv run python ml/refresh_store.py --through 2026-10-27
     uv run python ml/refresh_store.py --skip-load   # crawl only
 
-There is no Supabase here at all: publishing (make backtrack-publish) stays
-an owner-side chain that this script neither needs nor touches.
+There is no Supabase here at all.
 """
 
 import argparse

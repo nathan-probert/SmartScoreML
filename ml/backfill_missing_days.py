@@ -70,7 +70,7 @@ exponential backoff (nhl_client._get_json's shape); one failed batch fails
 the DATE (unmarked, retried later), never the whole run.
 
 Sweep bounds: at most MAX_MISSING_DAYS calendar days are processed in one run
-(a longer gap needs the local-store top-up path, publish_shot_cols.py, not an
+(a longer gap closes over successive runs, 14 days at a time, rather than an
 API crawl); each missing day costs 1 schedule request + 1 request per FINAL
 game played that day (~12-16 games/night worst case). Progress logs every
 5,000 upserted rows.
@@ -459,7 +459,7 @@ def backfill(env, through_date=None, dry=False, delay_seconds=None):
             + (
                 "bootstrap the local store first: uv run python ml/ml_history_store.py --bootstrap"
                 if ml_history_store.backend() == "sqlite"
-                else "run the publish/bootstrap chain once (make backtrack-publish ENV=prod) - "
+                else "pull the Storage ledger and run on the sqlite backend (ml_ledger.py pull) - "
                 "the helper never bootstraps"
             )
         )
@@ -485,8 +485,7 @@ def backfill(env, through_date=None, dry=False, delay_seconds=None):
     if len(missing) == MAX_MISSING_DAYS:
         print(
             f"WARNING: a {MAX_MISSING_DAYS}-day gap between {latest} and {through} stays OPEN at its tail - "
-            "walls of >14 missing days need the offline local-store top-up (publish_shot_cols.py), "
-            "not this bounded helper",
+            "the next run continues from the new latest date, 14 days at a time",
             flush=True,
         )
     done = marked_dates(env, missing[0])
