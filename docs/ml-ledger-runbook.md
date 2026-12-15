@@ -77,6 +77,14 @@ no ML-Daily-Features-prod rows runs the ledger and features steps FIRST for that
 no longer breaks a slate day. On a healthy day the gate skips in seconds.
 ```
 
+To copy a longer window (after SmartScore backfills Lineups-Actual-prod for
+past seasons with its `smartscore/scripts/backfill_actual_lineups.py`), run the
+ledger job by hand with `--since`:
+
+```
+uv run python ml/ledger_job.py --through-date 2026-12-14 --since 2021-10-01
+```
+
 ## What moved where vs the old flow
 
 | Was (Supabase DB) | Now |

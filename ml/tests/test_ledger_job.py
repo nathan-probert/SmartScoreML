@@ -32,7 +32,9 @@ def _wire(monkeypatch, tmp_path):
     monkeypatch.setattr(
         job.ml_ledger, "push", lambda: calls.append("push") or {"20262027": ("uploaded", 1), "20252026": ("same", 0)}
     )
-    monkeypatch.setattr(job.ledger_sync, "sync", lambda through: calls.append(("sync", through)) or {"skaters": 1})
+    monkeypatch.setattr(
+        job.ledger_sync, "sync", lambda through, lookback: calls.append(("sync", through, lookback)) or {"skaters": 1}
+    )
     monkeypatch.setattr(job.ml_history_store, "latest_date", lambda table: "2026-12-13")
     return calls
 
@@ -40,8 +42,14 @@ def _wire(monkeypatch, tmp_path):
 def test_run_pulls_syncs_and_pushes(monkeypatch, tmp_path):
     calls = _wire(monkeypatch, tmp_path)
     result = job.run("2026-12-14")
-    assert calls == ["pull", ("sync", "2026-12-14"), "push"]
+    assert calls == ["pull", ("sync", "2026-12-14", 7), "push"]
     assert result["pushed"] == ["20262027"] and result["sync"] == {"skaters": 1}
+
+
+def test_since_widens_the_window(monkeypatch, tmp_path):
+    calls = _wire(monkeypatch, tmp_path)
+    job.run("2026-12-14", since="2026-12-01")
+    assert calls[1] == ("sync", "2026-12-14", 14)
 
 
 def test_dry_run_only_pulls(monkeypatch, tmp_path):

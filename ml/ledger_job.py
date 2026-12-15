@@ -19,6 +19,7 @@ Usage::
     uv run python ml/ledger_job.py                 # through yesterday (ET)
     uv run python ml/ledger_job.py --through-date 2026-12-14
     uv run python ml/ledger_job.py --dry           # pull + report, no writes
+    uv run python ml/ledger_job.py --since 2021-10-01   # re-copy a longer window (backfills)
 """
 
 import argparse
@@ -40,8 +41,11 @@ def yesterday_et(now=None):
     return (now.date() - datetime.timedelta(days=1)).isoformat()
 
 
-def run(through_date=None, dry=False):
+def run(through_date=None, dry=False, since=None):
     through = through_date or yesterday_et()
+    lookback = ledger_sync.LOOKBACK_DAYS
+    if since:
+        lookback = (datetime.date.fromisoformat(through) - datetime.date.fromisoformat(since)).days + 1
     os.environ["ML_HISTORY_BACKEND"] = "sqlite"
     working = ml_ledger.pull()
     os.environ["ML_HISTORY_DB"] = str(working)
@@ -50,7 +54,7 @@ def run(through_date=None, dry=False):
     if dry:
         return {"statusCode": 200, "through": through, "dry": True, "pushed": []}
 
-    summary = ledger_sync.sync(through)
+    summary = ledger_sync.sync(through, lookback)
     pushed = ml_ledger.push()
     changed = [season for season, (status, _) in pushed.items() if status == "uploaded"]
     print(f"ledger push: {len(changed)} season file(s) changed: {changed}", flush=True)
@@ -61,8 +65,13 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--through-date", default=None, help="last game date to copy (default: yesterday in ET)")
     parser.add_argument("--dry", action="store_true", help="pull and report only: no ledger writes, no upload")
+    parser.add_argument(
+        "--since",
+        default=None,
+        help=f"first game date to copy (default: the last {ledger_sync.LOOKBACK_DAYS} days); for backfills",
+    )
     args = parser.parse_args(argv)
-    return 0 if run(args.through_date, args.dry)["statusCode"] == 200 else 1
+    return 0 if run(args.through_date, args.dry, args.since)["statusCode"] == 200 else 1
 
 
 if __name__ == "__main__":
