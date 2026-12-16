@@ -143,6 +143,7 @@ _here = Path(__file__).resolve()
 _root = _here.parents[1]
 sys.path.insert(0, str(_here.parent))
 sys.path.insert(1, str(_here.parent))
+import ml_eval  # noqa: E402  (same directory: the shared pick rule)
 import ml_features  # noqa: E402  (same directory: the shared feature math)
 import ml_ledger  # noqa: E402  (same directory: the per-season ledger files + the shared season rule)
 import publish_daily_features  # noqa: E402  (same directory: the nightly publisher's published column list)
@@ -842,19 +843,7 @@ def site_top_picks(sim):
     ranked and are skipped, mirroring ml_eval.daily_picks' NaN handling; a group
     whose every member is NaN produces no pick.
     """
-    picks = []
-    for _, day in sim.groupby("date", sort=True):
-        for tims in CHALLENGE_GROUPS:
-            members = day[day["tims"] == tims]
-            if members.empty:
-                continue
-            healthy = members[members["injury_status"].fillna("").astype(str).str.upper() != "INJURIED"]
-            pool = healthy if not healthy.empty else members
-            pool = pool[pool["prob"].notna()]
-            if pool.empty:
-                continue
-            picks.append(pool.loc[pool["prob"].idxmax()])
-    return pd.DataFrame(picks)
+    return ml_eval.deployed_picks(sim, "prob")
 
 
 def pick_rows_to_picks_db(picks):

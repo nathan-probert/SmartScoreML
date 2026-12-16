@@ -4,6 +4,14 @@ The metric that counts: per game date, one pick per tims group (1/2/3), the
 argmax of a method's score; a pick is a hit iff that player scored. Baselines
 are scored the same way: straight gpg, straight hgpg, the old hand-tuned
 weights (``live``) and a random pick.
+
+Two pick rules are scored for the ensemble:
+
+  * ``ensemble`` - argmax of the mean within-group rank percentile (the
+    research rule the MODEL_NOTES numbers use)
+  * ``deployed`` - the rule the site actually applies (``deployed_picks``):
+    argmax of the mean member probability, skipping injured players. This is
+    the number that predicts what the site will do.
 """
 
 import numpy as np
@@ -11,7 +19,14 @@ import pandas as pd
 from sklearn.metrics import roc_auc_score
 
 from ml_features import DEFAULT_FEATURES
-from ml_models import ENSEMBLE_MEMBERS, ensemble_rank, fit_member
+from ml_models import ENSEMBLE_MEMBERS, ensemble_rank, fit_member, mean_probability
+
+CHALLENGE_GROUPS = (1, 2, 3)
+
+# Evaluation splits. walkforward is the headline: each test season is scored
+# by a model trained only on earlier seasons, the way the deployed model runs.
+SPLITS = ("walkforward", "kfold", "seasons")
+WALKFORWARD_SEASONS = 3
 
 # The old hand-tuned weights (the Rust scorer); the baseline to beat.
 LIVE_WEIGHTS = {
@@ -60,6 +75,33 @@ def daily_picks(sim, score_col):
     return pd.DataFrame(picks)
 
 
+def deployed_picks(sim, score_col="prob"):
+    """THE live pick rule, shared with run_daily_picks.site_top_picks.
+
+    SmartScore-UI's Top Picks panel sorts the slate by ``stat`` (the
+    published probability) and takes each tims group's first non-INJURIED
+    row, falling back to the group's top row when everyone is injured. Rows
+    with a NaN score cannot be ranked; a group with no finite score yields no
+    pick. ``injury_status`` is optional (history rows do not carry it).
+    """
+    picks = []
+    for _, day in sim.groupby("date", sort=True):
+        for tims in CHALLENGE_GROUPS:
+            members = day[day["tims"] == tims]
+            if members.empty:
+                continue
+            if "injury_status" in members:
+                healthy = members[members["injury_status"].fillna("").astype(str).str.upper() != "INJURIED"]
+                pool = healthy if not healthy.empty else members
+            else:
+                pool = members
+            pool = pool[pool[score_col].notna()]
+            if pool.empty:
+                continue
+            picks.append(pool.loc[pool[score_col].idxmax()])
+    return pd.DataFrame(picks)
+
+
 def score_picks(picks, tag):
     hits = int((picks["scored"] == 1).sum())
     total = len(picks)
@@ -99,24 +141,69 @@ def fold_blocks(dates, splits_count, seed):
     return np.array_split(dates, splits_count)
 
 
+def fold_plan(frame, args):
+    """[(label, train_rows, test_dates)] for the chosen split.
+
+    walkforward - one fold per test season (``args.test_seasons``, default
+                  the last WALKFORWARD_SEASONS seasons with challenge
+                  picks); each trains on every scored row dated before that
+                  season's first game, so nothing from the test season or
+                  later is ever seen.
+    kfold       - shuffled date blocks; trains on the other blocks, which
+                  includes LATER dates. Kept for comparing with MODEL_NOTES.
+    seasons     - one fold: train before ``test_start``, test from it on.
+
+    ``min_season`` (walkforward / seasons) drops training seasons that start
+    before that year. ``train_subset=challenge`` keeps only tims-group rows.
+    """
+    scored = frame["scored"].notna()
+    challenge = frame["tims"].isin(CHALLENGE_GROUPS) & scored
+    season = frame["season"].astype(str)
+    plan = []
+    if args.split == "walkforward":
+        seasons = sorted(season[challenge].unique())
+        wanted = getattr(args, "test_seasons", None) or seasons[-WALKFORWARD_SEASONS:]
+        for label in wanted:
+            in_season = season == str(label)
+            test_dates = frame.loc[challenge & in_season, "date"].unique()
+            if not len(test_dates):
+                raise ValueError(f"walkforward: no challenge dates in season {label}")
+            start = frame.loc[in_season, "date"].min()
+            plan.append((str(label), frame[scored & (frame["date"] < start)], test_dates))
+    elif args.split == "kfold":
+        blocks = fold_blocks(frame.loc[challenge, "date"].unique(), args.splits, args.seed)
+        for number, block in enumerate(blocks, start=1):
+            plan.append((str(number), frame[scored & ~frame["date"].isin(block)], block))
+    elif args.split == "seasons":
+        test_start = getattr(args, "test_start", None) or TEST_START
+        test_dates = frame.loc[frame["date"] >= test_start, "date"].unique()
+        plan.append(("1", frame[scored & (frame["date"] < test_start)], test_dates))
+    else:
+        raise ValueError(f"unknown split: {args.split}")
+
+    min_season = getattr(args, "min_season", None)
+    out = []
+    for label, train_rows, test_dates in plan:
+        keep = pd.Series(True, index=train_rows.index)
+        if min_season is not None and args.split != "kfold":
+            start_year = pd.to_numeric(train_rows["season"].astype(str).str[:4], errors="coerce")
+            keep &= start_year >= min_season
+        if args.train_subset == "challenge":
+            keep &= train_rows["tims"].isin(CHALLENGE_GROUPS)
+        out.append((label, train_rows[keep], pd.Index(test_dates)))
+    return out
+
+
 def run_folds(frame, args, features=DEFAULT_FEATURES):
     """Train + simulate each fold; collect per-method pick tables and stats.
 
-    ``args`` needs: split, splits, seed, train_subset, model, lgbm_config,
-    ranker, and optionally test_start / min_season (seasons split)."""
-    challenge = frame["tims"].isin([1, 2, 3]) & frame["scored"].notna()
-
-    if args.split == "seasons":
-        test_start = getattr(args, "test_start", TEST_START)
-        blocks = [frame.loc[frame["date"] >= test_start, "date"].unique()]
-    else:
-        challenge_dates = frame.loc[challenge, "date"].unique()
-        blocks = fold_blocks(challenge_dates, args.splits, args.seed)
-
+    ``args`` needs: split, train_subset, model, lgbm_config, ranker; plus
+    splits/seed (kfold), test_seasons (walkforward, optional), test_start
+    (seasons) and min_season (optional). See fold_plan."""
     stats = []
     point_name = args.model
     if point_name == "ensemble":
-        method_order = ["gpg", "hgpg", "live", "hgb", "logreg", "lgbm", "ensemble"]
+        method_order = ["gpg", "hgpg", "live", "hgb", "logreg", "lgbm", "ensemble", "deployed"]
     else:
         method_order = ["gpg", "hgpg", "live", point_name, "logreg"]
     if args.ranker != "none":
@@ -130,19 +217,10 @@ def run_folds(frame, args, features=DEFAULT_FEATURES):
         member = fit_member(name, train, features, lgbm_config=args.lgbm_config)
         return member.predict(test)
 
-    for number, block_dates in enumerate(blocks, start=1):
-        test_dates = pd.Index(block_dates)
+    for number, (label, train, test_dates) in enumerate(fold_plan(frame, args), start=1):
         test_all = frame[frame["date"].isin(test_dates)]
         # Sim rows: challenge rows on the held-out dates.
-        test = test_all[test_all["tims"].isin([1, 2, 3]) & test_all["scored"].notna()].copy()
-        if args.split == "kfold":
-            train_all = frame[~frame["date"].isin(test_dates) & frame["scored"].notna()]
-        else:
-            train_all = frame[(frame["date"] < getattr(args, "test_start", TEST_START)) & frame["scored"].notna()]
-            if getattr(args, "min_season", None) is not None:
-                season_start = pd.to_numeric(train_all["season"].astype(str).str[:4], errors="coerce")
-                train_all = train_all[season_start >= args.min_season]
-        train = train_all[train_all["tims"].isin([1, 2, 3])] if args.train_subset == "challenge" else train_all
+        test = test_all[test_all["tims"].isin(CHALLENGE_GROUPS) & test_all["scored"].notna()].copy()
 
         sim = test.copy()
         for tag, col in (("gpg", "gpg"), ("hgpg", "hgpg")):
@@ -163,6 +241,8 @@ def run_folds(frame, args, features=DEFAULT_FEATURES):
             sim["ensemble"] = ensemble_rank(sim)
             for method in ("hgb", "logreg", "lgbm", "ensemble"):
                 pooled[method].append(daily_picks(sim, method))
+            sim["deployed"] = mean_probability(sim)
+            pooled["deployed"].append(deployed_picks(sim, "deployed"))
             aucs.append(roc_auc_score(test["scored"].astype(int), sim["ensemble"]))
         else:
             prob_point = fit_predict(point_name, train, test)
@@ -178,14 +258,18 @@ def run_folds(frame, args, features=DEFAULT_FEATURES):
             pooled["ranker"].append(daily_picks(sim, "ranker"))
 
         for method, picks in pooled.items():
-            stats.append({"fold": number, "method": method, **score_picks(picks[-1], method)})
+            stats.append({"fold": label, "method": method, **score_picks(picks[-1], method)})
         if point_name == "ensemble":
-            out_cols = [col for col in PICK_FILE_COLUMNS if col != "hgb"] + ["hgb", "lgbm", "ensemble"]
+            out_cols = [col for col in PICK_FILE_COLUMNS if col != "hgb"] + ["hgb", "lgbm", "ensemble", "deployed"]
         else:
             out_cols = [point_name if col == "hgb" else col for col in PICK_FILE_COLUMNS]
         out_cols += (["ranker"] if args.ranker != "none" else []) + ["random"]
-        out_rows.append(sim[out_cols].assign(fold=number))
-        print(f"  fold {number}: {len(sim):,} sim rows across {test['date'].nunique()} dates", flush=True)
+        out_rows.append(sim[out_cols].assign(fold=label))
+        print(
+            f"  fold {label}: trained on {len(train):,} rows through {train['date'].max()}; "
+            f"{len(sim):,} sim rows across {test['date'].nunique()} dates",
+            flush=True,
+        )
 
     return stats, pooled, pd.concat(out_rows, ignore_index=True), aucs
 

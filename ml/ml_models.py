@@ -240,3 +240,9 @@ def ensemble_rank(sim, members=ENSEMBLE_MEMBERS):
     """
     ranks = sim.groupby(["date", "tims"])[list(members)].rank(pct=True)
     return ranks.mean(axis=1)
+
+
+def mean_probability(sim, members=ENSEMBLE_MEMBERS):
+    """Mean of the members' probabilities: the published ``stat`` before
+    calibration, and the score the deployed pick rule ranks on."""
+    return sim[list(members)].mean(axis=1)
