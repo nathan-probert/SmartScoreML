@@ -379,3 +379,25 @@ def test_sync_writes_the_actual_starter_line_from_the_ledger_log(monkeypatch, le
     assert (line["date"], line["games_played"], line["record"], line["gaa"]) == (DAY, 1, "1-0-0", 2.0)
     assert line["save_pct"] == pytest.approx(29 / 31)
     assert (logged["saves"], logged["goals_against"], logged["decision"]) == (17, 3, "L")
+
+
+@pytest.mark.usefixtures("ledger")
+def test_season_goalie_log_reads_each_season_once():
+    games = [
+        ("2021-07-05", 2020030411, "20202021"),  # the delayed 2020-21 final, played in July
+        ("2021-10-12", 2021020001, "20212022"),
+        ("2022-10-07", 2022020001, "20222023"),
+    ]
+    mls.upsert_rows(
+        sync_mod.TEAM_TABLE,
+        [{"season": season, "team_abbrev": "MTL", "date": day, "game_id": game} for day, game, season in games],
+    )
+    mls.upsert_rows(
+        sync_mod.GOALIE_STARTS_TABLE,
+        [row for day, game, _ in games for row in _game(day, game, "MTL", [(30, 1, 60.0, 30, 28, 2, "W")])],
+    )
+    log, short = sync_mod.season_goalie_log({"20212022", "20222023"}, "2026-12-16")
+    # one row per game, no season read twice, and the July final neither joins
+    # 2021-22's log nor makes it look like it starts late
+    assert sorted(r["game_id"] for r in log) == [2021020001, 2022020001]
+    assert short == []
