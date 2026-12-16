@@ -62,7 +62,9 @@ refresh_mod = importlib.util.module_from_spec(_RSPEC)
 sys.modules["refresh_store"] = refresh_mod
 _RSPEC.loader.exec_module(refresh_mod)
 
-model = mod.model
+model = mod.ml_features
+import ml_eval  # noqa: E402
+
 pdf_mod = mod.publish_daily_features
 
 
@@ -900,7 +902,7 @@ def test_pick_rows_one_per_group_and_order():
             "ensemble": [0.4, 0.8, 0.6, np.nan],
         }
     )
-    picks = model.daily_picks(frame, "ensemble")
+    picks = ml_eval.daily_picks(frame, "ensemble")
     row_map = dict(zip(picks["tims"], picks["player_id"]))
     # highest ensemble member per group; tims=3 is all-NaN -> daily_picks
     # (documented) skips that group, and a real slate would then hard-fail in
@@ -917,7 +919,7 @@ def test_validate_picks_rejects_wrong_shape():
             "ensemble": [0.5, 0.6],
         }
     )
-    picks = model.daily_picks(sim, "ensemble")
+    picks = ml_eval.daily_picks(sim, "ensemble")
     with pytest.raises(RuntimeError, match="3 picks"):
         mod.validate_picks(picks, ON_DATE)
 
@@ -1068,7 +1070,7 @@ def test_artifact_v1_fallback_warns_loud_and_still_picks(capsys):
     # the loud retrain warning is printed at load time
     assert "LEGACY ARTIFACT FORMAT" in capsys.readouterr().out
     # and the shape the daily pass needs: one pick per (date, tims) group
-    picks = model.daily_picks(sim, "ensemble")
+    picks = ml_eval.daily_picks(sim, "ensemble")
     assert len(picks) == 1
 
 

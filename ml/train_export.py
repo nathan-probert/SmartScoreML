@@ -11,15 +11,15 @@ is an owner-invoked, one-shot command.
 
 RAMBLE FREE / NO FORKING
 
-Every hyperparameter lives in ``ml/model.py``
-(fit_hgb, fit_lgbm, fit_logreg, fit_ranker pins). This script imports model.py
-math verbatim and adds one thing only: the deployment mode, where ALL scored
+Every hyperparameter lives in ``ml/ml_models.py`` (make_* builders) and
+every feature in ``ml/ml_features.py``. This script reuses both verbatim
+(ml_models.fit_member) and adds one thing only: the deployment mode, where ALL scored
 rows through --through-date are ONE training fold (no held-out test, no fold
 sim), then exports everything a predict-only inference process needs.
 
 SEED + MEASURED NUMBERS
 
-The fitted estimators are always pinned random_state=0 inside model.py;
+The fitted estimators are always pinned random_state=0 inside ml_models.py;
 --seed only drives the k-fold date shuffle when --oof measures THIS bundle.
 Canonical deployment seed is 0 - the best of the repo's pooled out-of-fold
 sweep (pooled OOF pick accuracy, one pick per tims group per day):
@@ -86,18 +86,16 @@ import sys
 import time
 from pathlib import Path
 
-import numpy as np  # noqa: E402
+import joblib
+import pandas as pd
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT / "smartscore"))
-sys.path.insert(1, Path(__file__).resolve().parent)
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-import joblib  # noqa: E402
-
-# noqa: E402
-import pandas as pd  # noqa: E402 (model.py uses the global pd namespace)
-
-import model  # noqa: E402
+import ml_data  # noqa: E402
+import ml_eval  # noqa: E402
+import ml_features  # noqa: E402
+import ml_models  # noqa: E402
 
 CACHE_DIR = ROOT / "data" / "ml"
 
@@ -121,16 +119,16 @@ def git_commit():
 
 
 def load_frame(args):
-    """The through-date frame via model.py's own builders - no fork."""
+    """The through-date frame via ml_features' builders - no fork."""
     print(f"loading frames (env={args.env}, source={args.source}) ...", flush=True)
-    players, teams, goalies = model.load_frames(args.env, refresh=args.refresh)
+    players, teams, goalies = ml_data.load_frames(args.env, refresh=args.refresh)
     # The live API can return empty strings for the rate columns on rows the
     # publish wrote before a rate existed (pandas infers object dtype, and
     # lightgbm refuses object columns outright - the CSV round-trip used to
     # mask this by writing "" and re-reading it as NaN). Coerce every
     # numeric-expected column back to numbers: "" -> NaN, the same value the
     # CSV path always trained on.
-    numeric = set(model.SHOT_FEATURES) | {
+    numeric = set(ml_features.SHOT_FEATURES) | {
         "gpg",
         "hgpg",
         "five_gpg",
@@ -151,9 +149,9 @@ def load_frame(args):
         for column in frame.columns:
             if column in numeric and frame[column].dtype == object:
                 frame[column] = pd.to_numeric(frame[column], errors="coerce")
-    starters = model.load_starters() if args.goalie == "actual" else None
-    frame = model.build_frame(players, teams, goalies, source=args.source, starters=starters)
-    frame = model.add_derived(frame, teams, source=args.source)
+    starters = ml_data.load_starters() if args.goalie == "actual" else None
+    frame = ml_features.build_frame(players, teams, goalies, source=args.source, starters=starters)
+    frame = ml_features.add_derived(frame, teams, source=args.source)
     frame = frame[frame["scored"].notna()].reset_index(drop=True)
     if args.through_date:
         frame = frame[frame["date"].astype(str) <= args.through_date].reset_index(drop=True)
@@ -164,128 +162,51 @@ def load_frame(args):
 def fit_bundle(frame, args):
     """Fit on ONE fold that is the whole scored frame (all through-date rows).
 
-    model.fit_hgb / fit_lgbm / fit_logreg / fit_ranker all take (train, test)
-    and fit on train; a one-row test frame keeps the calls verbatim while
-    making the returned in-fold predictions degenerate (discarded). Encoding
-    exactly mirrors model.categorise(frame, <empty>): category vocabulary from
-    the training columns only, strings to category dtype.
+    Each member comes from ml_models.fit_member, so hyperparameters and the
+    category encoding are exactly the ones the backtest measured. The
+    artifact stores the bare estimators (and the logreg Pipeline) that
+    run_daily_picks reads.
     """
-    probe = frame.iloc[:1]  # a one-row "test"; the 0-row shape trips sklearn
-    x_train, _ = model.categorise(frame, probe)
+    features = ml_features.DEFAULT_FEATURES
     timings = {}
-
-    # model.fit_* fit AND predict, returning a probability Series - the fitted
-    # estimator itself is not exposed. A capture wrapper on the estimator
-    # classes (set back after fitting) grabs the fitted objects WITHOUT
-    # touching any hyperparameter: construction stays 100% inside model.py.
-    captured = {}
-    cap_stack = []
-    import sklearn.ensemble  # noqa: E401, PLC0415, F401  (pre-seeds the modules we wrapper-capture)
-    import sklearn.linear_model  # noqa: E401, PLC0415, F401
-
-    try:
-        import lightgbm  # noqa:PLC0415  (optional dep; ranked bundle member)
-    except ImportError:
-        lightgbm = None  # ranker ships omitted; a warning comes from fit_bundle
-
-    def _wrap(holder, attr):
-        """Install a self-capturing subclass of holder.<attr>; restored later."""
-        base = getattr(holder, attr)
-
-        class _Captured(base):  # noqa: N801
-            def fit(self, *fit_args, **fit_kwargs):
-                result = super().fit(*fit_args, **fit_kwargs)
-                captured[attr] = self
-                return result
-
-        setattr(holder, attr, _Captured)
-        cap_stack.append((holder, attr, base))
-
-    for module, attr in (
-        (model, "HistGradientBoostingClassifier"),
-        (lightgbm, "LGBMClassifier"),
-        (lightgbm, "LGBMRanker"),
-        (model, "LogisticRegression"),  # model.py binds it from sklearn.linear_model
-        (model, "SimpleImputer"),  # logreg's pipeline preprocessing (artifact v2)
-        (model, "StandardScaler"),  # logreg's pipeline preprocessing (artifact v2)
-    ):
-        if module is not None and hasattr(module, attr):
-            _wrap(module, attr)
-
-    try:
+    fitted = {}
+    for name in ml_models.ENSEMBLE_MEMBERS:
         start = time.time()
-        model.fit_hgb(frame, probe)  # probability output discarded
-        timings["hgb_s"] = round(time.time() - start, 1)
+        fitted[name] = ml_models.fit_member(name, frame, features, lgbm_config=args.lgbm_config)
+        timings[f"{name}_s"] = round(time.time() - start, 1)
 
-        start = time.time()
-        model.fit_lgbm(frame, probe, args.lgbm_config)
-        timings["lgbm_s"] = round(time.time() - start, 1)
+    # The lambdarank ranker ships for traceability only (never in the
+    # ensemble); without lightgbm the bundle carries None.
+    start = time.time()
+    ranker_member = ml_models.fit_ranker(frame, features)
+    ranker = ranker_member.estimator if ranker_member.kind == "ranker" else None
+    if ranker is None:
+        print("ranker: lightgbm unavailable; bundle ships without it", flush=True)
+    timings["ranker_s"] = round(time.time() - start, 1)
 
-        start = time.time()
-        model.fit_logreg(frame, probe)
-        timings["logreg_s"] = round(time.time() - start, 1)
-
-        # Pin logreg's pipeline members NOW: model.fit_ranker's pairwise
-        # fallback (when lightgbm is missing) constructs its own
-        # SimpleImputer/StandardScaler in the same module namespace, and an
-        # earlier capture-list entry would otherwise grab the ranker's
-        # pair-diff-fitted preprocessing for the logreg pipeline.
-        logreg_imputer = captured.get("SimpleImputer")
-        logreg_scaler = captured.get("StandardScaler")
-
-        ranker = None
-        try:
-            model.fit_ranker(frame, probe, "lambdarank")
-        except ImportError:
-            ranker = captured.get("LGBMRanker")
-        if ranker is None:
-            print("ranker: lightgbm unavailable; bundle ships without it", flush=True)
-        timings["ranker_s"] = round(time.time() - start, 1)
-    finally:
-        for holder, name, base in cap_stack:
-            setattr(holder, name, base)
-
-    # unlock states: restore original classes so the objects pickle
-    _restored = {attr: base for holder, attr, base in cap_stack}
-    for attr, estimator in captured.items():
-        try:
-            estimator.__class__ = _restored[attr]
-        except TypeError:
-            pass
-
-    hgb = captured["HistGradientBoostingClassifier"]
-    lgbm = captured.get("LGBMClassifier")
-    # ARTIFACT v2: export logreg as the FULL fitted pipeline
-    # (SimpleImputer(median) -> StandardScaler -> LogisticRegression) - exactly
-    # the object chain fit_logreg produced. Exporting the bare inner estimator
-    # (v1) left live inference broken two ways: the imputer never ran on the
-    # NaN-bearing live frames (ValueError: Input X contains NaN) and the LR ran
-    # on unscaled features (it was fitted on the scaled block). The trained
-    # sklearn Pipeline is plain-picklable, so option (a) is used.
-    logreg = model.make_pipeline(logreg_imputer, logreg_scaler, captured["LogisticRegression"])
+    hgb = fitted["hgb"].estimator
+    lgbm = fitted["lgbm"].estimator
+    # ARTIFACT v2: logreg is the FULL fitted Pipeline (SimpleImputer(median)
+    # -> StandardScaler -> LogisticRegression), so live NaN-bearing frames
+    # are imputed and scaled exactly as in training.
+    logreg = fitted["logreg"].estimator
 
     # Calibrated probability: monotonic isotonic fit of the mean member
     # probability onto the binary `scored` label. Monotonicity guarantees the
-    # published probability cannot reorder picks (ranking stays on the ensemble
-    # percentile); the fit only rescales the probability to the observed rate.
+    # published probability cannot reorder picks; the fit only rescales the
+    # probability to the observed rate.
     calibrator = None
     try:
         from sklearn.isotonic import IsotonicRegression  # noqa: PLC0415
 
-        probe = frame.iloc[:1]
-        x_train, _ = model.categorise(frame, probe)
-        raw_prob = pd.Series(0.0, index=frame.index)
-        for name, member, cols in (
-            ("hgb", hgb, list(model.DATASET_FEATURES)),
-            ("lgbm", lgbm, list(model.DATASET_FEATURES)),
-            ("logreg", logreg, list(model.NUMERIC_FEATURES)),
-        ):
-            raw_prob = raw_prob + np.asarray(member.predict_proba(x_train[cols])[:, 1], dtype=float) / 3.0
+        raw_prob = sum(fitted[name].predict(frame).to_numpy(dtype=float) for name in ml_models.ENSEMBLE_MEMBERS) / 3.0
         calibrator = IsotonicRegression(y_min=0.0, y_max=1.0, out_of_bounds="clip")
-        calibrator.fit(raw_prob.to_numpy(dtype=float), frame["scored"].astype(int).to_numpy())
+        calibrator.fit(raw_prob, frame["scored"].astype(int).to_numpy())
     except Exception as exc:  # noqa: BLE001
         print(f"WARNING: calibrator fit skipped: {exc}", flush=True)
         calibrator = None
+
+    vocab = fitted["hgb"].vocab
 
     bundle = {
         # --- ARTIFACT CONTRACT keys (sibling-agreed; the daily pass reads both
@@ -298,13 +219,10 @@ def fit_bundle(frame, args):
         "seed": args.seed,
         "git_hash": (g := git_commit()),
         "generated_at": (generated_at := datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds")),
-        "feature_order": list(model.DATASET_FEATURES),
-        "categorical_maps": {
-            col: sorted(str(value) for value in frame[col].dropna().astype(str).unique())
-            for col in model.CATEGORICAL_FEATURES
-        },
+        "feature_order": features.all,
+        "categorical_maps": vocab,
         # The documented ensemble scoring recipe, verbatim the daily pass must
-        # reproduce: per model.run_folds' ensemble column - predict each
+        # reproduce: per ml_eval.run_folds' ensemble column - predict each
         # member, fillna(0), rank(pct=True) within (date, tims), MEAN across
         # the {hgb, lgbm, logreg} ranks (the ranker is exported for
         # traceability only, never in the ensemble mean), then daily_picks
@@ -314,8 +232,8 @@ def fit_bundle(frame, args):
             "ensemble_members": ["hgb", "lgbm", "logreg"],
             "ranker_in_ensemble": False,
             "fillna_before_rank": 0.0,
-            "logreg_features": list(model.NUMERIC_FEATURES),
-            "pick_rule": "model.daily_picks: max ensemble value within each "
+            "logreg_features": list(features.numeric),
+            "pick_rule": "ml_eval.daily_picks: max ensemble value within each "
             "(date, tims in {1,2,3}); exactly one pick per group per date",
             "required_snapshot_columns": list(FRAME_SOURCE_COLUMNS[args.source]),
         },
@@ -333,13 +251,10 @@ def fit_bundle(frame, args):
         "lgbm": lgbm,
         "logreg": logreg,
         "ranker": ranker,
-        "numeric_features": list(model.NUMERIC_FEATURES),
-        "categorical_features": list(model.CATEGORICAL_FEATURES),
-        "all_features": list(model.DATASET_FEATURES),
-        "categories": {
-            col: sorted(str(value) for value in frame[col].dropna().astype(str).unique())
-            for col in model.CATEGORICAL_FEATURES
-        },
+        "numeric_features": list(features.numeric),
+        "categorical_features": list(features.categorical),
+        "all_features": features.all,
+        "categories": vocab,
         "required_snapshot_columns": FRAME_SOURCE_COLUMNS[args.source],
         "metadata": {
             "train_through": str(frame["date"].max()),
@@ -388,32 +303,31 @@ FRAME_SOURCE_COLUMNS = {
 
 
 def run_oof(frame, args):
-    """Measure THIS bundle seed's pooled OOF pick accuracy via model.run_folds.
+    """Measure THIS bundle seed's pooled OOF pick accuracy via ml_eval.run_folds.
 
     Slow by design (a full k-fold sim; seeds 1/3 measured ~29.28/29.82% on the
     current cache). Skipped by default; the metadata seed table is the quoted
     number meanwhile.
     """
 
-    class _Args:  # model.run_folds expects the argparse surface of model.main()
+    class _Args:  # ml_eval.run_folds expects the argparse surface of model.main()
         refresh = False
         env = args.env
         split = "kfold"
         splits = args.oof_splits
-        test_start = model.TEST_START
+        test_start = ml_eval.TEST_START
         min_season = None
         seed = args.seed
         train_subset = "all"
-        model_ = "ensemble"
-        model_name = "ensemble"
+        model = "ensemble"
         ranker = "none"
         lgbm_config = args.lgbm_config
 
     print(f"oof: {args.oof_splits}-fold sim at seed {args.seed} (slow) ...", flush=True)
     start = time.time()
-    _, pooled, _, _ = model.run_folds(frame, _Args())
+    _, pooled, _, _ = ml_eval.run_folds(frame, _Args())
     picks = pd.concat(pooled["ensemble"], ignore_index=True)
-    result = model.score_picks(picks, "ensemble_oof")
+    result = ml_eval.score_picks(picks, "ensemble_oof")
     print(
         f"oof pooled seed {args.seed}: {result['hits']}/{result['total']} "
         f"= {result['acc']:.2f}% over {result['days']} dates ({time.time() - start:.0f}s)",
@@ -452,7 +366,7 @@ def main():
     parser.add_argument("--refresh", action="store_true", help="re-download the table CSV caches")
     parser.add_argument(
         "--source",
-        choices=model.FRAME_SOURCES,
+        choices=ml_features.FRAME_SOURCES,
         default="sqlite",
         help="sqlite (default, local raw store) or supabase (published 16 columns)",
     )
@@ -477,7 +391,7 @@ def main():
         "--oof", action="store_true", help="run the k-fold sim after fitting (slow; measures this seed)"
     )
     parser.add_argument("--oof-splits", type=int, default=5)
-    parser.add_argument("--lgbm-config", choices=list(model.LGBM_CONFIGS), default=LGBM_CONFIG)
+    parser.add_argument("--lgbm-config", choices=list(ml_models.LGBM_CONFIGS), default=LGBM_CONFIG)
     parser.add_argument(
         "--out", default=None, help="override the artifact path (default data/ml/artifact_<through>_<seed>.joblib)"
     )
