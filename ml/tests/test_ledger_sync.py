@@ -442,3 +442,17 @@ def test_starter_line_ignores_preseason_games():
     assert set(lines) == {"2026-10-08", "2026-10-10"}  # no line for the preseason start itself
     assert lines["2026-10-08"]["games_played"] is None  # the opener is his club debut
     assert lines["2026-10-10"]["games_played"] == 1 and lines["2026-10-10"]["gaa"] == 1.0
+
+
+def test_starter_line_skips_a_goalie_with_an_earlier_start_missing_its_box_score():
+    log = [
+        # stored before the box score line was kept: no goals against
+        *_game("2026-10-08", 1, "MTL", [(30, 1, None, None, None, None, None)]),
+        *_game("2026-10-10", 2, "MTL", [(30, 1, 60.0, 30, 28, 2, "W")]),
+        *_game("2026-10-12", 3, "MTL", [(30, 1, 60.0, 30, 30, 0, "W")]),
+    ]
+    rows, report = sync_mod.starter_line_rows(log, {"2026-10-12"}, {("20262027", 30, "2026-10-12"): (5, "3-1-1")})
+    assert rows == []
+    assert report["mismatched"] == 1 and report["corrected"] == 0
+    rows, report = sync_mod.starter_line_rows(log, {"2026-10-12"})
+    assert rows == [] and report["incomplete"] == 1
