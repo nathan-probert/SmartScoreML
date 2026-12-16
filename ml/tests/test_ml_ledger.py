@@ -16,6 +16,7 @@ import sys
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
+import numpy as np
 import pandas as pd
 import pytest
 
@@ -444,3 +445,77 @@ def test_opposing_goalie_prefers_recorded_starter_when_opted_in():
     assert actual.loc["2026-11-02", "gaa"] == 2.5  # no record that day: proxy stands
     # frames without goalie ids (the live publish path) keep the proxy
     assert list(model.opposing_goalie_rows(goalies.drop(columns="player_id"), starters)["gaa"]) == [2.5, 2.5]
+
+
+@pytest.mark.usefixtures("store")
+def test_published_features_match_the_training_frame(monkeypatch):
+    """Train/live parity: the features the nightly publisher writes for a
+    slate the night before must equal what training rebuilds for the same
+    games once they are in the ledger. Both go through
+    ml_features.training_frame over the same ledger rows."""
+    import ml_data  # noqa: PLC0415
+
+    D = "2026-11-19"
+    days = ["2026-11-10", "2026-11-12", "2026-11-14", "2026-11-17", D]
+    rng = np.random.default_rng(3)
+    players, teams, goalies = [], [], []
+    for day in days:
+        for club, opp, home in (("TOR", "MTL", True), ("MTL", "TOR", False)):
+            teams.append({"season": "20262027", "team_abbrev": club, "game_id": days.index(day) + 1, "date": day})
+            goalies.append(
+                {
+                    "season": "20262027",
+                    "player_id": 90 if club == "TOR" else 91,
+                    "team_abbrev": club,
+                    "date": day,
+                    "gaa": 2.5,
+                    "save_pct": 0.91,
+                    "record": "1-0-0",
+                    "shutouts": 0,
+                    "games_played": 5,
+                }
+            )
+            for player_id in (7, 8) if club == "TOR" else (17,):
+                goals = int(rng.integers(0, 2))
+                row = {
+                    "date": day,
+                    "player_id": player_id,
+                    "name": f"p{player_id}",
+                    "team_name": "Toronto" if club == "TOR" else "Montreal",
+                    "team_abbrev": club,
+                    "opponent_abbrev": opp,
+                    "home": home,
+                    "scored": int(goals > 0),
+                    "gpg": 0.3,
+                    "ppg": 0.1,
+                    "game_goals": goals,
+                    "game_shots": int(rng.integers(1, 5)),
+                    "game_toi_min": float(rng.uniform(10, 20)),
+                }
+                if player_id == 8 and day == "2026-11-12":
+                    row.update(game_goals=None, game_shots=None, game_toi_min=None)  # box score never landed
+                players.append(row)
+    mls.upsert_rows(PLAYER_TABLE, players)
+    mls.upsert_rows(TEAM_TABLE, teams)
+    mls.upsert_rows("Goalie-Snapshots-backtrack-prod", goalies)
+
+    monkeypatch.setattr(rdp, "SUPABASE_ADMIN_CLIENT", MagicMock(name="supabase_admin"))
+    schedule = {
+        "gameWeek": [
+            {"date": D, "games": [{"gameType": 2, "homeTeam": {"abbrev": "TOR"}, "awayTeam": {"abbrev": "MTL"}}]}
+        ]
+    }
+    monkeypatch.setattr(pdf.nhl_client, "fetch_schedule", lambda date: schedule)
+    published = pdf.compute_features(D, "prod", dry=True).set_index("player_id").sort_index()
+
+    history = ml_data.load_frames("prod")
+    trained = model.training_frame(*history, source="supabase")
+    trained = trained[trained["date"] == D].set_index("player_id").sort_index()
+
+    columns = [*model.SHOT_FEATURES, *pdf.STREAK_COLUMNS]
+    assert list(published.index) == [7, 8, 17]
+    pd.testing.assert_frame_equal(
+        published[columns].astype(float), trained[columns].astype(float), check_names=False, check_like=True
+    )
+    # The game with no box score is left out of player 8's series.
+    assert published.loc[8, "career_games"] == 3 and published.loc[7, "career_games"] == 4

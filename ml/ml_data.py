@@ -9,6 +9,7 @@ cached as a CSV under data/ml/ so repeat runs never touch the network.
 No feature math lives here; see ml_features.py.
 """
 
+import os
 import sqlite3
 import time
 from pathlib import Path
@@ -16,6 +17,7 @@ from pathlib import Path
 import pandas as pd
 
 import ml_history_store
+import ml_ledger
 from ml_config import SUPABASE_ADMIN_CLIENT
 
 CACHE_DIR = Path(__file__).resolve().parents[1] / "data" / "ml"
@@ -65,12 +67,21 @@ def _fetch_window(table, order_cols, lo, hi, chunk):
 
 
 def fetch_table(table, order_cols, refresh=False, chunk=PAGE):
-    """Download one table into a CSV cache and return it as a DataFrame.
+    """One history table as a DataFrame.
 
-    ``ML_HISTORY_BACKEND=sqlite`` reads the local store instead of PostgREST:
-    one SELECT (no month windows - those exist for PostgREST's statement
-    timeout, not a local index), same CSV cache afterwards so the training
-    cache's reproducibility semantics are unchanged."""
+    ``ML_HISTORY_BACKEND=sqlite`` (use_ledger) reads the local ledger with
+    one SELECT and no cache. The supabase backend downloads through
+    PostgREST in month windows into a CSV cache under data/ml/."""
+    if ml_history_store.backend() == "sqlite":
+        # The local ledger is the source itself; a CSV copy would only go
+        # stale behind the nightly ledger job.
+        frame = ml_history_store.fetch_window(
+            table, columns=["*"], lo="0000-01-01", hi="9999-12-31", order_cols=order_cols
+        )
+        if frame.empty:
+            raise RuntimeError(f"{table} is empty in the ledger - wrong --env, or the ledger was not pulled")
+        return frame
+
     CACHE_DIR.mkdir(parents=True, exist_ok=True)
     path = CACHE_DIR / f"{table.lower().replace('-', '_')}.csv"
     if path.exists() and not refresh:
@@ -78,16 +89,6 @@ def fetch_table(table, order_cols, refresh=False, chunk=PAGE):
 
     print(f"fetching {table} ...", flush=True)
     start = time.time()
-    if ml_history_store.backend() == "sqlite":
-        frame = ml_history_store.fetch_window(
-            table, columns=["*"], lo="0000-01-01", hi="9999-12-31", order_cols=order_cols
-        )
-        if frame.empty:
-            raise RuntimeError(f"{table} is empty - wrong --env, or nothing was published to it")
-        frame.to_csv(path, index=False)
-        print(f"  {len(frame):,} rows in {time.time() - start:.0f}s -> {path.name}")
-        return frame
-
     first = SUPABASE_ADMIN_CLIENT.table(table).select("date").order("date").limit(1).execute().data
     last = SUPABASE_ADMIN_CLIENT.table(table).select("date").order("date", desc=True).limit(1).execute().data
     if not first or not last:
@@ -162,3 +163,19 @@ def raw_player_games():
     )
     con.close()
     return games
+
+
+def use_ledger(path=None):
+    """Point every history read at the SQLite ledger (the training source).
+
+    ``path`` is an existing ledger file; without it the per-season files are
+    pulled from Storage and materialized (ml_ledger.pull). The Postgres
+    backtrack tables the supabase backend would read were dropped in the
+    Nov 2026 cutover, so training always reads the ledger. Returns the path.
+    """
+    os.environ["ML_HISTORY_BACKEND"] = "sqlite"
+    if path is None:
+        path = ml_ledger.pull()
+    os.environ["ML_HISTORY_DB"] = str(path)
+    print(f"history reads: ledger {path}", flush=True)
+    return Path(path)

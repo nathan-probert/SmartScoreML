@@ -20,7 +20,12 @@ import numpy as np
 import pandas as pd
 
 import ml_data
+import ml_ledger
 from lineup_project import project as project_lineups
+
+# The per-game box score columns the ledger stores on every player row (the
+# nightly ledger job copies them from SmartScore's Lineups-Actual).
+LEDGER_RAW_COLUMNS = ["game_goals", "game_shots", "game_toi_min"]
 
 # Where the frame's shot/TOI block and club identity come from. "sqlite"
 # computes them from the raw store via shot_features()/club_map(); "supabase"
@@ -352,6 +357,48 @@ def shot_features():
     return shot_features_from_games(ml_data.raw_player_games())
 
 
+def ledger_shot_features(rows, pregame_date=None):
+    """The 14 SHOT_FEATURES for every (date, player_id) in ``rows``, computed
+    from the ledger's per-game box score columns (LEDGER_RAW_COLUMNS) with
+    the shared core ``shot_features_from_games``.
+
+    Training and the nightly publisher both call this, so a game's features
+    are the same whether they were published the night before or rebuilt
+    later for training.
+
+    * Rows with a box score line (game_goals and game_shots known) form each
+      player's game series.
+    * Rows on ``pregame_date`` without a line (the publisher's slate rows,
+      the game not played yet) get a placeholder zero line; features are
+      prior-games-only, so the placeholder never enters its own row.
+    * Any other row without a line (a game whose box score never landed)
+      is left out of the series and gets NaN features.
+
+    The season key is ml_ledger.season_of(date), the same rule the ledger
+    files are split by.
+    """
+    rows = rows[["date", "player_id", *LEDGER_RAW_COLUMNS]].copy()
+    rows["date"] = rows["date"].astype(str)
+    known = rows["game_goals"].notna() & rows["game_shots"].notna()
+    pregame = (rows["date"] == str(pregame_date)) & ~known if pregame_date else pd.Series(False, index=rows.index)
+    dropped = rows[~known & ~pregame]
+    if len(dropped):
+        days = sorted(set(dropped["date"]))
+        print(
+            f"WARNING: shot block: {len(dropped)} ledger row(s) have no box score line "
+            f"(game day(s) {days[:5]}{'...' if len(days) > 5 else ''}) - left out of the game series, "
+            "their own shot features are NaN",
+            flush=True,
+        )
+    games = pd.concat(
+        [rows[known], rows[pregame].assign(game_goals=0, game_shots=0, game_toi_min=0)], ignore_index=True
+    )
+    games = games.drop_duplicates(["date", "player_id"], keep="first")
+    games = games.rename(columns={"game_goals": "goals", "game_shots": "shots", "game_toi_min": "toi"})
+    games["season"] = games["date"].map(ml_ledger.season_of)
+    return shot_features_from_games(games)
+
+
 def projected_lineup_features(frame):
     """Method-b projected units + prior-only linemate quality.
 
@@ -471,7 +518,7 @@ def projected_lineup_features(frame):
     )
 
 
-def add_derived(frame, teams, source="sqlite"):
+def add_derived(frame, teams, source="sqlite", pregame_date=None):
     """V2 features layered onto the joined frame. Everything stays pre-game.
 
     Composed of add_history_features (prevN/rest/shot block - the half the
@@ -479,10 +526,10 @@ def add_derived(frame, teams, source="sqlite"):
     add_rank_features (the same-day percentiles, always computed live).
     Training runs the whole composition; the daily run's small-table path
     runs ONLY add_rank_features - the history half arrives published."""
-    return add_rank_features(add_history_features(frame, teams, source=source))
+    return add_rank_features(add_history_features(frame, teams, source=source, pregame_date=pregame_date))
 
 
-def add_history_features(frame, teams, source="sqlite"):
+def add_history_features(frame, teams, source="sqlite", pregame_date=None):
     """The history-derived half of add_derived: past-games context only.
 
     * prevN_goals / games_since_goal - past scored labels shifted one row per
@@ -534,21 +581,29 @@ def add_history_features(frame, teams, source="sqlite"):
         validate="many_to_one",
     )
 
-    # Prior-games-only shot / TOI / shooting block. On the sqlite path it is
-    # computed from the raw boxscore layer; on the supabase path the same
-    # columns were published on the snapshot rows (shot-columns migration),
-    # so the merge is skipped - the frame already carries them.
+    # Prior-games-only shot / TOI / shooting block. The supabase (ledger)
+    # source computes it from the ledger's per-game box score columns
+    # (ledger_shot_features, the same call the nightly publisher makes);
+    # frames without those columns must already carry the published block.
+    # The sqlite source computes it from the raw store's player_games.
     if source == "supabase":
+        if set(LEDGER_RAW_COLUMNS) <= set(frame.columns):
+            frame = frame.drop(columns=SHOT_FEATURES, errors="ignore").merge(
+                ledger_shot_features(frame, pregame_date=pregame_date),
+                on=["date", "player_id"],
+                how="left",
+                validate="many_to_one",
+            )
         missing = sorted(set(SHOT_FEATURES) - set(frame.columns))
         if missing:
             raise RuntimeError(
-                f"source=supabase but snapshot rows lack {missing}; "
-                "the shot-columns backfill has not populated this env"
+                f"source=supabase but the rows carry neither the ledger box score columns "
+                f"{LEDGER_RAW_COLUMNS} nor the shot block {missing}"
             )
     else:
-        # The snapshot rows may already carry the published shot columns (the
-        # shot-columns backfill writes them); the sqlite source computes the
-        # block itself, so never merge onto its own names.
+        # The snapshot rows may already carry the published shot columns;
+        # the sqlite source computes the block itself, so never merge onto
+        # its own names.
         frame = frame.drop(columns=SHOT_FEATURES, errors="ignore")
         frame = frame.merge(
             shot_features(),
@@ -624,3 +679,12 @@ def categorise(train, test, features=DEFAULT_FEATURES):
     """Train and test matrices encoded on the training vocabulary only."""
     vocab = vocabulary(train, features)
     return encode(train, vocab, features), encode(test, vocab, features)
+
+
+def training_frame(players, teams, goalies, source="supabase", starters=None, pregame_date=None):
+    """The one feature build: join (build_frame) then every derived feature
+    (add_derived). Training, the backtest and the nightly publisher all call
+    this; the publisher passes ``pregame_date`` for its not-yet-played slate
+    rows."""
+    frame = build_frame(players, teams, goalies, source=source, starters=starters)
+    return add_derived(frame, teams, source=source, pregame_date=pregame_date)

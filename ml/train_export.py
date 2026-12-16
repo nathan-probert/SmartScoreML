@@ -66,11 +66,11 @@ either; joblib dedupes the shared estimator references):
     rows, dates, fit seconds, library versions, expected OOF accuracy table)
 
 USAGE (owner-run, from the repo root; .env supplies Supabase config when
---source supabase; sqlite uses data/raw_nhl.sqlite)
+the ledger pull; --source sqlite uses data/raw_nhl.sqlite)
 
     uv run python ml/train_export.py \
-        [--through-date YYYY-MM-DD] [--seed 0] [--env dev]
-        [--source sqlite|supabase] [--oof] [--upload]
+        [--through-date YYYY-MM-DD] [--seed 0] [--env prod] [--ledger PATH]
+        [--source supabase|sqlite] [--oof] [--upload]
         [--s3-bucket ML_S3_BUCKET] [--s3-prefix predict/ml]
 
 --upload uploads via boto3 bucket/prefix from --s3-bucket/--s3-prefix (or the
@@ -121,6 +121,8 @@ def git_commit():
 def load_frame(args):
     """The through-date frame via ml_features' builders - no fork."""
     print(f"loading frames (env={args.env}, source={args.source}) ...", flush=True)
+    if args.source == "supabase":
+        ml_data.use_ledger(args.ledger)
     players, teams, goalies = ml_data.load_frames(args.env, refresh=args.refresh)
     # The live API can return empty strings for the rate columns on rows the
     # publish wrote before a rate existed (pandas infers object dtype, and
@@ -150,8 +152,7 @@ def load_frame(args):
             if column in numeric and frame[column].dtype == object:
                 frame[column] = pd.to_numeric(frame[column], errors="coerce")
     starters = ml_data.load_starters() if args.goalie == "actual" else None
-    frame = ml_features.build_frame(players, teams, goalies, source=args.source, starters=starters)
-    frame = ml_features.add_derived(frame, teams, source=args.source)
+    frame = ml_features.training_frame(players, teams, goalies, source=args.source, starters=starters)
     frame = frame[frame["scored"].notna()].reset_index(drop=True)
     if args.through_date:
         frame = frame[frame["date"].astype(str) <= args.through_date].reset_index(drop=True)
@@ -420,13 +421,20 @@ def upload_artifact(path, args):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--env", default="dev", help="backtrack-table suffix (dev default locally; prod for deploy)")
+    parser.add_argument("--env", default="prod", help="history table suffix (the ledger holds prod)")
     parser.add_argument("--refresh", action="store_true", help="re-download the table CSV caches")
     parser.add_argument(
         "--source",
         choices=ml_features.FRAME_SOURCES,
-        default="sqlite",
-        help="sqlite (default, local raw store) or supabase (published 16 columns)",
+        default="supabase",
+        help="supabase (default): the ledger, the same rows the nightly publisher reads; "
+        "sqlite: the raw NHL store's player_games for clubs and the shot block (research only).",
+    )
+    parser.add_argument(
+        "--ledger",
+        type=Path,
+        default=None,
+        help="an already-materialized ledger SQLite file (default: pull the ledger from Storage)",
     )
     parser.add_argument(
         "--goalie",
