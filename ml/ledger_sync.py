@@ -33,9 +33,12 @@ starter_line_rows rebuilds every actual starter's season-to-date line (GAA,
 save %, W-L-OTL record, shutouts, games played) from the season's goalie box
 scores in ``goalie_starts``, with the same formulas as the reconstructed
 history (local_store.compute_goalie_features), and writes it to
-``goalie_snapshots_backtrack`` wherever that goalie has no row yet.
+``goalie_snapshots_backtrack`` wherever that goalie has no row yet, or where
+the stored row (the morning snapshot's club-stats line) disagrees with the
+box scores: that line can be a game off, and training uses what really
+happened.
 
-Values the ledger already holds (the reconstructed history) are never
+Other values the ledger already holds (the reconstructed history) are never
 overwritten; only missing ones are filled.
 
 It re-reads the last :data:`LOOKBACK_DAYS` days on every run (all writes are
@@ -355,12 +358,18 @@ def starter_line_rows(log, dates, existing=None):
       goalie to play (a shared shutout is credited to nobody).
 
     Preseason games are ignored, like the history. A club debut gets NULLs. ``existing`` maps
-    (season, player_id, date) to the games_played already stored; those are
-    not rewritten, only compared. Returns (rows, report): report counts
-    ``written``, ``kept`` (already stored), ``mismatched`` (stored
-    games_played differs from the log) and ``incomplete`` (skipped: one of
-    his earlier games that season has no decision recorded, so his record
-    and shutouts can't be counted)."""
+    (season, player_id, date) to the stored line's (games_played, record).
+    A stored line that matches the box scores is kept. One that doesn't is
+    the morning snapshot's club-stats line, which can be a game off (see
+    docs/ml-ledger-runbook.md); the box-score line replaces it, because
+    training uses only what really happened. Returns (rows, report): report
+    counts ``written`` (new lines), ``kept`` (stored and matching),
+    ``corrected`` (stored, a different games played or record, replaced),
+    ``mismatched`` (stored and different but left as is, because the log is
+    incomplete), ``incomplete`` (skipped: one of his earlier games that
+    season has no decision recorded, so his record and shutouts can't be
+    counted) and ``gp_offsets`` ({stored minus box-score games played:
+    count} over the corrected and mismatched lines)."""
     existing = existing or {}
     log = [r for r in log if _counts(r)]
     appearances = [r for r in log if _is_appearance(r)]
@@ -374,7 +383,8 @@ def starter_line_rows(log, dates, existing=None):
         season = ml_ledger.season_of(row["date"])
         history.setdefault((season, int(row["player_id"]), row["team_abbrev"]), []).append(row)
 
-    rows, report = [], {"written": 0, "kept": 0, "mismatched": 0, "incomplete": 0}
+    rows = []
+    report = {"written": 0, "kept": 0, "corrected": 0, "mismatched": 0, "incomplete": 0, "gp_offsets": {}}
     for start in log:
         if start["date"] not in dates or not start.get("started"):
             continue
@@ -387,14 +397,23 @@ def starter_line_rows(log, dates, existing=None):
         ]
         line = _season_line(prior, played)
         key = (season, player_id, start["date"])
+        complete = not any(r["game_id"] not in decided for r in prior)
         if key in existing:
-            report["kept"] += 1
-            if (existing[key] or 0) != (line["games_played"] or 0):
+            stored_gp, stored_record = existing[key]
+            if (stored_gp or 0) == (line["games_played"] or 0) and (stored_record == line["record"] or not complete):
+                report["kept"] += 1
+                continue
+            offset = (stored_gp or 0) - (line["games_played"] or 0)
+            report["gp_offsets"][offset] = report["gp_offsets"].get(offset, 0) + 1
+            if not complete:
                 report["mismatched"] += 1
-            continue
-        if any(r["game_id"] not in decided for r in prior):
+                continue
+            report["corrected"] += 1
+        elif not complete:
             report["incomplete"] += 1
             continue
+        else:
+            report["written"] += 1
         rows.append(
             {
                 "season": season,
@@ -406,7 +425,6 @@ def starter_line_rows(log, dates, existing=None):
                 **line,
             }
         )
-        report["written"] += 1
     return rows, report
 
 
@@ -489,23 +507,32 @@ def _write_starter_lines(dates, end):
             flush=True,
         )
     stored = ml_history_store.fetch_window(
-        GOALIE_SNAPSHOT_TABLE, ["season", "player_id", "date", "games_played"], min(dates), end, ["date", "player_id"]
+        GOALIE_SNAPSHOT_TABLE,
+        ["season", "player_id", "date", "games_played", "record"],
+        min(dates),
+        end,
+        ["date", "player_id"],
     )
     existing = {
-        (str(r.season), int(r.player_id), r.date): (None if pd.isna(r.games_played) else int(r.games_played))
+        (str(r.season), int(r.player_id), r.date): (
+            None if pd.isna(r.games_played) else int(r.games_played),
+            None if pd.isna(r.record) else r.record,
+        )
         for r in stored.itertuples(index=False)
     }
     rows, report = starter_line_rows(log, set(dates), existing)
     ml_history_store.upsert_rows(GOALIE_SNAPSHOT_TABLE, rows)
     print(
-        f"starter goalie lines: {report['written']} written, {report['kept']} already stored "
-        f"({report['mismatched']} with a different games played), {report['incomplete']} skipped "
-        "(one of the goalie's earlier games has no decision yet)",
+        f"starter goalie lines: {report['written']} written, {report['kept']} already stored and matching, "
+        f"{report['corrected']} stored lines corrected from the box scores, {report['mismatched']} stored "
+        f"lines differ but can't be checked yet, {report['incomplete']} skipped "
+        "(one of the goalie's earlier games has no decision yet); "
+        f"stored minus box-score games played: {report['gp_offsets']}",
         flush=True,
     )
     if report["mismatched"] or report["incomplete"]:
         print("WARNING: ledger sync: the goalie box score log looks incomplete - see the line above", flush=True)
-    return report["written"]
+    return report["written"] + report["corrected"]
 
 
 def sync(through_date, lookback_days=LOOKBACK_DAYS):

@@ -330,7 +330,7 @@ def test_starter_line_rebuilds_the_season_to_date_line():
     ]
     rows, report = sync_mod.starter_line_rows(log, {"2026-10-08", "2026-10-14", "2026-10-16"})
     lines = {(r["player_id"], r["date"]): r for r in rows}
-    assert report == {"written": 3, "kept": 0, "mismatched": 0, "incomplete": 0}
+    assert report == {"written": 3, "kept": 0, "corrected": 0, "mismatched": 0, "incomplete": 0, "gp_offsets": {}}
     debut = lines[(30, "2026-10-08")]
     assert debut["games_played"] is None and debut["gaa"] is None and debut["record"] is None
     # 31 shared game 2 in relief (his W, no shutout credit: 30 played too)
@@ -350,10 +350,38 @@ def test_starter_line_keeps_stored_rows_and_skips_an_incomplete_log():
         *_game("2026-10-10", 2, "MTL", [(30, 1, 60.0, 30, 28, 2, "L")]),
         *_game("2026-10-10", 3, "TOR", [(40, 1, 60.0, 30, 30, 0, "W")]),
     ]
-    existing = {("20262027", 40, "2026-10-10"): 4}
+    existing = {("20262027", 40, "2026-10-10"): (None, None), ("20262027", 30, "2026-10-10"): (2, "0-1-0")}
     rows, report = sync_mod.starter_line_rows(log, {"2026-10-10"}, existing)
     assert rows == []
-    assert report == {"written": 0, "kept": 1, "mismatched": 1, "incomplete": 1}
+    # 40's stored debut line matches; 30's differs but his log has an undecided game
+    assert report == {"written": 0, "kept": 1, "corrected": 0, "mismatched": 1, "incomplete": 0, "gp_offsets": {1: 1}}
+
+
+def test_starter_line_corrects_a_stored_line_that_is_a_game_off():
+    log = [
+        *_game("2026-10-08", 1, "MTL", [(30, 1, 60.0, 30, 28, 2, "W")]),
+        *_game("2026-10-10", 2, "MTL", [(30, 1, 60.0, 30, 27, 3, "L")]),
+        *_game("2026-10-12", 3, "MTL", [(30, 1, 60.0, 30, 30, 0, "W")]),
+        *_game("2026-10-12", 4, "TOR", [(40, 1, 60.0, 30, 29, 1, "W")]),
+    ]
+    existing = {
+        # a snapshot taken before the NHL counted his 10-10 game
+        ("20262027", 30, "2026-10-12"): (1, "1-0-0"),
+        # a debut whose snapshot already holds a line
+        ("20262027", 40, "2026-10-12"): (1, "1-0-0"),
+    }
+    rows, report = sync_mod.starter_line_rows(log, {"2026-10-12"}, existing)
+    lines = {r["player_id"]: r for r in rows}
+    assert (lines[30]["games_played"], lines[30]["record"]) == (2, "1-1-0")
+    assert lines[40]["games_played"] is None
+    assert report == {
+        "written": 0,
+        "kept": 0,
+        "corrected": 2,
+        "mismatched": 0,
+        "incomplete": 0,
+        "gp_offsets": {-1: 1, 1: 1},
+    }
 
 
 def test_sync_writes_the_actual_starter_line_from_the_ledger_log(monkeypatch, ledger):
