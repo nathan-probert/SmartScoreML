@@ -219,7 +219,6 @@ def compute_features(on_date, env, dry=False):
         return None
     print(f"slate {on_date}: {len(clubs)} club(s), {len(candidates)} candidate player(s)", flush=True)
 
-    player_ids = [int(pid) for pid in candidates["player_id"]]
     history = ledger_history(on_date)
     teams = ml_history_store.fetch_window(
         LEDGER_TEAM_TABLE, TEAM_FETCH_COLUMNS, "0000-01-01", on_date, ["date", "team_abbrev"]
@@ -229,18 +228,19 @@ def compute_features(on_date, env, dry=False):
     )
     teams = pd.concat([teams, synthetic_team_rows(clubs, on_date)], ignore_index=True)
 
-    shot_block = shot_block_from_history(on_date, player_ids, history)
     today = synthetic_slate_rows(candidates, clubs, on_date)
-    today = today.merge(shot_block, on=["date", "player_id"], how="left", validate="one_to_one")
     # ppg lives ONLY on the ledger rows (the live snapshot carries gpg /
     # hgpg / five_gpg / hppg but not ppg) - carry each player's latest
-    # published single-season PP rate onto the synthetic row: the SAME
-    # value the full-ledger path merged from the history rows.
+    # published single-season PP rate onto the synthetic row.
     latest_ppg = history.sort_values("date").groupby("player_id").tail(1)[["player_id", "ppg"]]
     today = today.merge(latest_ppg, on="player_id", how="left", validate="one_to_one")
 
-    frame = ml_features.build_frame(pd.concat([history, today], ignore_index=True), teams, goalies, source="supabase")
-    derived = ml_features.add_derived(frame, teams, source="supabase")
+    # The same feature build training runs (ml_features.training_frame); the
+    # slate rows have no box score yet, so pregame_date gives them a
+    # placeholder line that never enters their own features.
+    derived = ml_features.training_frame(
+        pd.concat([history, today], ignore_index=True), teams, goalies, source="supabase", pregame_date=on_date
+    )
     rows = derived[derived["date"] == on_date].reset_index(drop=True)
     # build_frame renamed team_abbrev -> club / opponent_abbrev -> opp.
     columns = [
@@ -359,55 +359,6 @@ def ledger_history(on_date):
     if missing:
         raise RuntimeError(f"ledger fetch lacks expected column(s) {missing}")
     return frame
-
-
-def shot_block_from_history(on_date, player_ids, history):
-    """The 14 shot/TOI features for ``on_date``, computed EXACTLY from the
-    materialized Storage ledger - the shared pandas core
-    (ml_features.shot_features_from_games - imported, never forked) over the
-    published per-game record (the stage-2 raw columns game_goals /
-    game_shots / game_toi_min), plus ONE synthetic pre-game row per player
-    (its own zeros can never enter its features - every definition is
-    shifted one game).
-
-    Rows with NO count facts (game_shots or game_goals NULL) are DROPPED
-    from the series and the math runs over the available raw rows only
-    (partial-prefix recompute, LOUD-warned); a NULL game_toi_min with KNOWN
-    counts is KEPT (the core's own NaN semantics)."""
-    games = history[["date", "player_id", "game_goals", "game_shots", "game_toi_min"]].copy()
-    incomplete_mask = history["game_goals"].isna() | history["game_shots"].isna()
-    incomplete = int(incomplete_mask.sum())
-    if incomplete:
-        null_days = sorted(set(history.loc[incomplete_mask, "date"].astype(str)))
-        print(
-            f"WARNING: shot-block dropped {incomplete} published row(s) that carry no per-game raw stat "
-            f"(pre-top-up lateness; game day(s) {null_days[:5]}"
-            f"{'...' if len(null_days) > 5 else ''}) - the rolling/ewm/career features are computed over "
-            "the available raw rows only (partial-prefix recompute)",
-            flush=True,
-        )
-        games = games[~incomplete_mask.values]
-    games = games.rename(columns={"game_goals": "goals", "game_shots": "shots", "game_toi_min": "toi"})
-    games["season"] = games["date"].map(ml_ledger.season_of)
-    games["player_id"] = pd.to_numeric(games["player_id"])
-    have = set(games.loc[games["date"] == on_date, "player_id"])
-    synthetic_ids = [pid for pid in dict.fromkeys(player_ids) if pid not in have]
-    synthetic = pd.DataFrame(
-        {
-            "player_id": synthetic_ids,
-            "date": on_date,
-            "season": ml_ledger.season_of(on_date),
-            "goals": 0,
-            "shots": 0,
-            "toi": 0,
-        }
-    )
-    block = ml_features.shot_features_from_games(pd.concat([games, synthetic], ignore_index=True))
-    block = block[block["date"] == on_date].reset_index(drop=True)
-    missing = [col for col in ml_features.SHOT_FEATURES if col not in block.columns]
-    if missing:
-        raise RuntimeError(f"shot-block core produced no column(s) {missing} for {on_date}")
-    return block
 
 
 def main(argv=None):

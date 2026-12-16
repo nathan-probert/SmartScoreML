@@ -100,7 +100,7 @@ from pathlib import Path
 import ml_data
 import ml_eval
 from ml_config import ENV
-from ml_features import FRAME_SOURCES, LINEUP_MODES, add_derived, build_frame, feature_set
+from ml_features import FRAME_SOURCES, LINEUP_MODES, feature_set, training_frame
 from ml_models import LGBM_CONFIGS
 
 
@@ -109,7 +109,7 @@ def main():
     parser.add_argument("--refresh", action="store_true", help="re-download the cached table CSVs")
     parser.add_argument(
         "--env",
-        default=(ENV or "dev"),
+        default=(ENV or "prod"),
         help="environment suffix of the backtrack tables (dev or prod)",
     )
     parser.add_argument(
@@ -170,6 +170,12 @@ def main():
         help="lineup block: none (default), projected method b, or oracle (actual same-game units, upper bound only).",
     )
     parser.add_argument(
+        "--ledger",
+        type=Path,
+        default=None,
+        help="an already-materialized ledger SQLite file (default: pull the ledger from Storage)",
+    )
+    parser.add_argument(
         "--goalie",
         choices=["regular", "actual"],
         default="regular",
@@ -186,20 +192,20 @@ def main():
     parser.add_argument(
         "--source",
         choices=FRAME_SOURCES,
-        default="sqlite",
-        help="where the shot/TOI block and club identity come from: sqlite "
-        "(default; shot_features()/club_map() over the raw store) or supabase "
-        "(the columns published by the shot-columns migration).",
+        default="supabase",
+        help="supabase (default): the ledger, the same rows the nightly publisher reads; "
+        "sqlite: the raw NHL store's player_games for clubs and the shot block (research only).",
     )
     parser.add_argument("--model-file", type=Path, help="save pooled out-of-fold rows with predictions here")
     args = parser.parse_args()
 
     features = feature_set(args.lineup)
 
+    if args.source == "supabase":
+        ml_data.use_ledger(args.ledger)
     players, teams, goalies = ml_data.load_frames(args.env, refresh=args.refresh)
     starters = ml_data.load_starters() if args.goalie == "actual" else None
-    frame = build_frame(players, teams, goalies, source=args.source, starters=starters)
-    frame = add_derived(frame, teams, source=args.source)
+    frame = training_frame(players, teams, goalies, source=args.source, starters=starters)
 
     cover = {
         "date range": f"{frame['date'].min()} .. {frame['date'].max()}",
