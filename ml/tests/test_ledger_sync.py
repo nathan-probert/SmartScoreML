@@ -29,6 +29,7 @@ mls = _load("ml_history_store")
 sync_mod = _load("ledger_sync")
 
 DAY = "2026-12-14"
+EMPTY = {"skaters": 0, "goalies": 0, "teams": 0, "opp_goalies": 0, "snapshots": 0, "dates": 0}
 
 
 def _source():
@@ -136,7 +137,7 @@ def ledger(tmp_path, monkeypatch):
 def test_sync_copies_skaters_goalies_teams_and_markers(monkeypatch):
     monkeypatch.setattr(sync_mod, "fetch_source", lambda lo, hi: _source())
     summary = sync_mod.sync(DAY)
-    assert summary == {"skaters": 4, "goalies": 2, "teams": 2, "dates": 1}
+    assert summary == {"skaters": 4, "goalies": 2, "teams": 2, "opp_goalies": 0, "snapshots": 0, "dates": 1}
     with mls.connect() as con:
         players = {
             r["player_id"]: dict(r)
@@ -164,7 +165,14 @@ def test_sync_copies_skaters_goalies_teams_and_markers(monkeypatch):
     assert teams["TOR"]["game_id"] == 2026020500 and teams["TOR"]["tgpg"] is None
     assert [(m["date"], m["games"], m["player_games"]) for m in markers] == [(DAY, 1, 4)]
     # idempotent: same counts, nothing duplicated (team rows already past the latest date)
-    assert sync_mod.sync(DAY) == {"skaters": 4, "goalies": 2, "teams": 0, "dates": 1}
+    assert sync_mod.sync(DAY) == {
+        "skaters": 4,
+        "goalies": 2,
+        "teams": 0,
+        "opp_goalies": 0,
+        "snapshots": 0,
+        "dates": 1,
+    }
 
 
 @pytest.mark.usefixtures("ledger")
@@ -186,14 +194,14 @@ def test_sync_read_failure_is_a_warning(monkeypatch, capsys):
         raise RuntimeError("PGRST205")
 
     monkeypatch.setattr(sync_mod, "fetch_source", _boom)
-    assert sync_mod.sync(DAY) == {"skaters": 0, "goalies": 0, "teams": 0, "dates": 0}
+    assert sync_mod.sync(DAY) == EMPTY
     assert "could not read" in capsys.readouterr().out
 
 
 def test_sync_skips_off_the_sqlite_backend(monkeypatch):
     monkeypatch.setenv("ML_HISTORY_BACKEND", "supabase")
     monkeypatch.setattr(sync_mod, "fetch_source", lambda lo, hi: pytest.fail("must not read"))
-    assert sync_mod.sync(DAY) == {"skaters": 0, "goalies": 0, "teams": 0, "dates": 0}
+    assert sync_mod.sync(DAY) == EMPTY
 
 
 def test_sync_window(monkeypatch, ledger):
@@ -201,3 +209,78 @@ def test_sync_window(monkeypatch, ledger):
     monkeypatch.setattr(sync_mod, "fetch_source", lambda lo, hi: seen.update(lo=lo, hi=hi) or [])
     sync_mod.sync(DAY, lookback_days=7)
     assert seen == {"lo": "2026-12-08", "hi": DAY}
+
+
+def _snapshots():
+    """Morning Player-Snapshots-prod rows for players 1-4 (TOR vs MTL)."""
+    snap = {
+        "tgpg": 3.1,
+        "otga": 2.9,
+        "otshga": 0.1,
+        "opp_goalie_name": "G2",  # projected the backup; G1 started
+        "opp_goalie_gaa": 2.5,
+        "opp_goalie_save_pct": 0.91,
+        "opp_goalie_record": "4-3-1",
+        "opp_goalie_shutouts": 1,
+        "opp_goalie_games_played": 8,
+        "tims": 2,
+        "home": True,
+        "injury_status": None,
+        "lineup_unit": "F2",
+        "pp_unit": "PP2",
+        "lineup_status": "PROJECTED",
+    }
+    return {
+        (DAY, pid): {
+            **snap,
+            "date": DAY,
+            "player_id": pid,
+            "gpg": 0.1 * pid,
+            "hgpg": 0.2,
+            "five_gpg": 0.4,
+            "hppg": 0.05,
+        }
+        for pid in (1, 2, 3, 4)
+    }
+
+
+@pytest.mark.usefixtures("ledger")
+def test_sync_copies_the_morning_pregame_inputs(monkeypatch):
+    source = [{**row, "power_play_goals": 1 if row["player_id"] == 1 else 0} for row in _source()]
+    monkeypatch.setattr(sync_mod, "fetch_source", lambda lo, hi: source)
+    monkeypatch.setattr(sync_mod, "fetch_snapshots", lambda lo, hi: _snapshots())
+    # player 2 already carries a reconstructed rate: never overwritten
+    mls.upsert_rows(sync_mod.PLAYER_TABLE, [{"date": DAY, "player_id": 2, "gpg": 0.77}])
+    summary = sync_mod.sync(DAY)
+    assert summary["opp_goalies"] == 1 and summary["snapshots"] == 4
+    with mls.connect() as con:
+        players = {r["player_id"]: dict(r) for r in con.execute("SELECT * FROM player_snapshots_backtrack")}
+        teams = {r["team_abbrev"]: dict(r) for r in con.execute("SELECT * FROM team_stats_backtrack")}
+        goalies = [dict(r) for r in con.execute("SELECT * FROM goalie_snapshots_backtrack")]
+    assert players[1]["gpg"] == pytest.approx(0.1) and players[1]["tims"] == 2 and players[1]["home"] == 1
+    assert players[1]["game_ppg"] == 1 and players[3]["game_ppg"] == 0
+    # actual lineup stays in lineup_unit, the morning projection goes beside it
+    assert (players[1]["lineup_unit"], players[1]["proj_lineup_unit"]) == ("F1", "F2")
+    assert (players[1]["pp_unit"], players[1]["proj_pp_unit"], players[1]["proj_lineup_status"]) == (
+        "PP1",
+        "PP2",
+        "PROJECTED",
+    )
+    assert players[2]["gpg"] == pytest.approx(0.77) and players[2]["proj_lineup_unit"] is None
+    assert players[3]["gpg"] == pytest.approx(0.3)  # created row gets its rates too
+    # TOR's own rates land on its team row; MTL had no skater snapshot rows
+    assert (teams["TOR"]["tgpg"], teams["TOR"]["otga"], teams["TOR"]["otshga"]) == (3.1, 2.9, 0.1)
+    assert teams["MTL"]["tgpg"] is None
+    # the projected opposing goalie (G2, id 31 from the box score) with the line the model saw
+    assert len(goalies) == 1
+    goalie = goalies[0]
+    assert (goalie["player_id"], goalie["team_abbrev"], goalie["name"], goalie["games_played"]) == (31, "MTL", "G2", 8)
+    # idempotent
+    sync_mod.sync(DAY)
+    with mls.connect() as con:
+        assert con.execute("SELECT COUNT(*) FROM goalie_snapshots_backtrack").fetchone()[0] == 1
+
+
+def test_goalie_id_falls_back_to_a_stable_negative_id():
+    first = sync_mod._goalie_id("Not Dressed", _source(), DAY, "MTL")
+    assert first < 0 and first == sync_mod._goalie_id(" not dressed ", _source(), DAY, "MTL")

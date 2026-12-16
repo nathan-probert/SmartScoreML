@@ -85,6 +85,15 @@ ledger job by hand with `--since`:
 uv run python ml/ledger_job.py --through-date 2026-12-14 --since 2021-10-01
 ```
 
+Each sync also copies the morning pre-game inputs from `Player-Snapshots-prod`
+for the same games: player rates (gpg, hgpg, five_gpg, hppg, tims, home,
+injury), the projected lineup into `proj_lineup_unit` / `proj_pp_unit` /
+`proj_lineup_status`, the club rates onto the team rows and the projected
+opposing goalie into `goalie_snapshots_backtrack`. Values the ledger already
+holds are never overwritten. `game_ppg` (power-play goals) lets the feature
+build continue each player's `ppg` past the reconstructed history, so run
+the `--since` copy once after this change to fill it for past seasons.
+
 ## What moved where vs the old flow
 
 | Was (Supabase DB) | Now |

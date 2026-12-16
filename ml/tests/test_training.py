@@ -210,3 +210,35 @@ def test_calibrator_is_skipped_without_a_held_out_window(frame):
     args = SimpleNamespace(seed=0, lgbm_config="a", source="supabase", calibration_days=365)
     calibrator, summary = train_export.fit_calibrator(frame, ml_features.DEFAULT_FEATURES, args)
     assert calibrator is None and summary["skipped"]
+
+
+def test_fill_ppg_continues_the_season_rate_from_per_game_pp_goals():
+    frame = pd.DataFrame(
+        {
+            "player_id": [1] * 6 + [2] * 2,
+            "date": [
+                "2026-10-08",
+                "2026-10-10",
+                "2026-10-12",
+                "2026-10-14",
+                "2026-10-16",
+                "2026-10-18",
+                "2026-10-08",
+                "2026-10-10",
+            ],
+            # rows 0-1 reconstructed; 2+ only have game_ppg
+            "ppg": [0.0, 1.0, np.nan, np.nan, np.nan, np.nan, np.nan, np.nan],
+            "game_ppg": [np.nan, 1, 0, np.nan, 1, np.nan, 2, np.nan],
+        }
+    )
+    out = ml_features.fill_ppg(frame)
+    p1 = out[out["player_id"] == 1]["ppg"].tolist()
+    # entering game 3: anchor 1.0 x 1 prior game + 1 PP goal in game 2 = 2 over 2 games
+    assert p1[2] == pytest.approx(1.0)
+    assert p1[3] == pytest.approx(2 / 3)  # + 0 in game 3
+    # game 4 has no line: the chain breaks, the last known value carries forward
+    assert p1[4] == pytest.approx(2 / 3) and p1[5] == pytest.approx(2 / 3)
+    p2 = out[out["player_id"] == 2]["ppg"].tolist()
+    assert p2 == [0.0, 2.0]  # season start with no reconstructed rows
+    untouched = frame.assign(ppg=0.5)
+    pd.testing.assert_frame_equal(ml_features.fill_ppg(untouched), untouched)

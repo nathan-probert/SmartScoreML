@@ -151,6 +151,10 @@ CREATE TABLE IF NOT EXISTS "player_snapshots_backtrack" (
     "game_goals" INTEGER,
     "game_points" INTEGER,
     "game_toi_min" REAL,
+    "game_ppg" INTEGER,
+    "proj_lineup_unit" TEXT,
+    "proj_pp_unit" TEXT,
+    "proj_lineup_status" TEXT,
     CONSTRAINT "player_snapshots_backtrack_pkey" PRIMARY KEY ("date", "player_id")
 );
 CREATE INDEX IF NOT EXISTS "player_snapshots_backtrack_player_idx"
@@ -216,6 +220,34 @@ CREATE TABLE IF NOT EXISTS "player_game_raw_markers" (
 """
 
 
+# Columns added after ledger files already existed. CREATE TABLE IF NOT
+# EXISTS never alters an existing table, so ensure_columns adds these to an
+# older working database, and ml_ledger.materialize copies season files by
+# column name, so files written before a column existed still load.
+ADDED_COLUMNS = {
+    "player_snapshots_backtrack": {
+        "game_ppg": "INTEGER",
+        "proj_lineup_unit": "TEXT",
+        "proj_pp_unit": "TEXT",
+        "proj_lineup_status": "TEXT",
+    },
+}
+
+
+def table_columns(con, table, schema="main"):
+    """Column names of ``table`` (in ``schema``, e.g. an ATTACHed db)."""
+    return [row[1] for row in con.execute(f'PRAGMA "{schema}".table_info("{table}")')]
+
+
+def ensure_columns(con):
+    """ALTER TABLE ... ADD COLUMN for any ADDED_COLUMNS an older db lacks."""
+    for table, columns in ADDED_COLUMNS.items():
+        present = set(table_columns(con, table))
+        for column, kind in columns.items():
+            if column not in present:
+                con.execute(f'ALTER TABLE "{table}" ADD COLUMN "{column}" {kind}')
+
+
 def backend():
     """'sqlite' or 'supabase' (the default - see the module docstring)."""
     return os.environ.get("ML_HISTORY_BACKEND", "supabase")
@@ -272,6 +304,7 @@ def connect(readonly=True):
             con.execute("PRAGMA journal_mode=WAL")
             con.execute("PRAGMA synchronous=NORMAL")
             con.executescript(SCHEMA)
+            ensure_columns(con)
         con.row_factory = sqlite3.Row
         yield con
     finally:
