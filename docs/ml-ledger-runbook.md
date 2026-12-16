@@ -94,6 +94,24 @@ holds are never overwritten. `game_ppg` (power-play goals) lets the feature
 build continue each player's `ppg` past the reconstructed history, so run
 the `--since` copy once after this change to fill it for past seasons.
 
+Training uses the goalie who actually started, not the projected one. Each
+sync therefore also rebuilds every actual starter's season-to-date line
+(GAA, save %, W-L-OTL record, shutouts, games played) from the season's
+goalie box scores in `goalie_starts` and writes it to
+`goalie_snapshots_backtrack` wherever that goalie has no row yet
+(`ledger_sync.starter_line_rows`, the same formulas as the reconstructed
+history). It needs the whole season's goalie log, including SmartScore's W/L/O
+`decision` column, so after SmartScore starts storing decisions:
+
+1. refill this season's `Lineups-Actual` once in SmartScore
+   (`backfill_actual_lineups.py --from <season opener> --to <yesterday>`);
+2. run `ledger_job.py --since <season opener>`.
+
+The log line `starter goalie lines: ...` reports what was written, kept
+and skipped. A season whose goalie log doesn't start at the season's first
+game, or an earlier game with no decision yet, is skipped with a warning
+rather than written with an undercounted line.
+
 ## What moved where vs the old flow
 
 | Was (Supabase DB) | Now |

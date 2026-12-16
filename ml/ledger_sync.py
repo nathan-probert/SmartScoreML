@@ -11,7 +11,8 @@ This module mirrors that table into the ledger the model trains on:
   gets the raw block (game_goals / game_shots / game_points / game_toi_min /
   game_ppg) and the actual lineup columns; a row it lacks is created with
   the identity columns (name, team, opponent, scored) as well;
-* goalies -> ``goalie_starts`` (date, game_id, player_id, started, ...);
+* goalies -> ``goalie_starts`` (date, game_id, player_id, started, plus the
+  box score line: shots_against, saves, goals_against, decision);
 * teams -> one ``team_stats_backtrack`` row per club per game (rest-day
   features read the (date, team) pairs);
 * every date with skater stat rows gets a ``player_game_raw_markers`` row.
@@ -26,6 +27,14 @@ for these games carry exactly what was served:
 * the club rates (tgpg, otga, otshga) onto the team rows;
 * the projected opposing goalie's line into ``goalie_snapshots_backtrack``.
 
+Training uses the goalie who ACTUALLY started (ml_features.opposing_goalie_rows),
+so the snapshot's projected line is not enough when the projection was wrong.
+starter_line_rows rebuilds every actual starter's season-to-date line (GAA,
+save %, W-L-OTL record, shutouts, games played) from the season's goalie box
+scores in ``goalie_starts``, with the same formulas as the reconstructed
+history (local_store.compute_goalie_features), and writes it to
+``goalie_snapshots_backtrack`` wherever that goalie has no row yet.
+
 Values the ledger already holds (the reconstructed history) are never
 overwritten; only missing ones are filled.
 
@@ -38,6 +47,8 @@ only; a read failure warns and writes nothing, never failing the job.
 
 import datetime
 import zlib
+
+import pandas as pd
 
 import ml_history_store
 import ml_ledger
@@ -75,7 +86,24 @@ TEAM_TABLE = "Team-Stats-backtrack-prod"
 GOALIE_STARTS_TABLE = "Goalie-Starts-prod"
 MARKER_TABLE = "Player-Game-Raw-Markers-prod"
 LINEUP_COLUMNS = ("lineup_unit", "lineup_position_group", "pp_unit", "lineup_status")
-GOALIE_COLUMNS = ("date", "game_id", "player_id", "team_abbrev", "opponent_abbrev", "name", "toi_min")
+GOALIE_COLUMNS = (
+    "date",
+    "game_id",
+    "player_id",
+    "team_abbrev",
+    "opponent_abbrev",
+    "name",
+    "toi_min",
+    "shots_against",
+    "saves",
+    "goals_against",
+    "decision",
+)
+GOALIE_LOG_COLUMNS = ["date", "game_id", "player_id", "team_abbrev", "name", "started", *GOALIE_COLUMNS[6:]]
+DECISIONS = ("W", "L", "O")
+#: A season's goalie log must start within this many days of the season's
+#: first game in the ledger, or its season-to-date lines would undercount.
+SEASON_LOG_SLACK_DAYS = 3
 LOOKBACK_DAYS = 7
 PAGE = 1000
 
@@ -288,6 +316,129 @@ def goalie_snapshot_rows(source_rows, snapshots, covered=frozenset()):
     return rows
 
 
+def _season_start(season):
+    return f"{season[:4]}-07-01"
+
+
+def _is_appearance(row):
+    """A goalie who played: some ice time and a goals-against count (a
+    dressed backup who never went in has neither)."""
+    return (row.get("toi_min") or 0) > 0 and row.get("goals_against") is not None
+
+
+def starter_line_rows(log, dates, existing=None):
+    """goalie_snapshots_backtrack rows for the actual starters on ``dates``.
+
+    ``log`` is every goalie_starts row (dicts) of the seasons involved, from
+    each season's first game on. A starter's line counts only his earlier
+    appearances for the same club in the same season, strictly before the
+    game - the as-of-morning view the history holds:
+
+    * gaa = 60 * goals against / minutes; save_pct = saves / shots (0.0 on
+      no shots); record = W-L-O decisions; games_played = appearances;
+    * shutouts = wins with no goals against where he was his club's only
+      goalie to play (a shared shutout is credited to nobody).
+
+    A club debut gets NULLs, like the history. ``existing`` maps
+    (season, player_id, date) to the games_played already stored; those are
+    not rewritten, only compared. Returns (rows, report): report counts
+    ``written``, ``kept`` (already stored), ``mismatched`` (stored
+    games_played differs from the log) and ``incomplete`` (skipped: an
+    earlier game of that season has no decision recorded)."""
+    existing = existing or {}
+    appearances = [r for r in log if _is_appearance(r)]
+    played = {}
+    for row in appearances:
+        played.setdefault((row["game_id"], row["team_abbrev"]), []).append(row)
+    decided = {r["game_id"] for r in log if r.get("decision") in DECISIONS}
+    undecided = sorted({(r["date"], r["game_id"]) for r in appearances if r["game_id"] not in decided})
+
+    history = {}
+    for row in sorted(appearances, key=lambda r: (r["date"], r["game_id"])):
+        season = ml_ledger.season_of(row["date"])
+        history.setdefault((season, int(row["player_id"]), row["team_abbrev"]), []).append(row)
+
+    rows, report = [], {"written": 0, "kept": 0, "mismatched": 0, "incomplete": 0}
+    for start in log:
+        if start["date"] not in dates or not start.get("started"):
+            continue
+        season = ml_ledger.season_of(start["date"])
+        player_id = int(start["player_id"])
+        prior = [
+            r
+            for r in history.get((season, player_id, start["team_abbrev"]), [])
+            if (r["date"], r["game_id"]) < (start["date"], start["game_id"])
+        ]
+        line = _season_line(prior, played)
+        key = (season, player_id, start["date"])
+        if key in existing:
+            report["kept"] += 1
+            if (existing[key] or 0) != (line["games_played"] or 0):
+                report["mismatched"] += 1
+            continue
+        if any(
+            ml_ledger.season_of(day) == season and (day, game) < (start["date"], start["game_id"])
+            for day, game in undecided
+        ):
+            report["incomplete"] += 1
+            continue
+        rows.append(
+            {
+                "season": season,
+                "player_id": player_id,
+                "team_abbrev": start["team_abbrev"],
+                "team_name": team_map.to_place(start["team_abbrev"]),
+                "date": start["date"],
+                "name": start.get("name"),
+                **line,
+            }
+        )
+        report["written"] += 1
+    return rows, report
+
+
+def _season_line(prior, played):
+    if not prior:
+        return dict.fromkeys(("gaa", "save_pct", "record", "shutouts", "games_played"))
+    minutes = sum(r["toi_min"] for r in prior)
+    against = sum(r["goals_against"] for r in prior)
+    shots = sum(r.get("shots_against") or 0 for r in prior)
+    saves = sum(r.get("saves") or 0 for r in prior)
+    wins, losses, otl = (sum(r.get("decision") == d for r in prior) for d in DECISIONS)
+    shutouts = sum(
+        r.get("decision") == "W" and r["goals_against"] == 0 and len(played[(r["game_id"], r["team_abbrev"])]) == 1
+        for r in prior
+    )
+    return {
+        "gaa": 60.0 * against / minutes if minutes else None,
+        "save_pct": saves / shots if shots else 0.0,
+        "record": f"{wins}-{losses}-{otl}",
+        "shutouts": shutouts,
+        "games_played": len(prior),
+    }
+
+
+def season_goalie_log(seasons, end):
+    """Every goalie_starts row of ``seasons`` up to (not including) ``end``,
+    and the seasons whose log starts too late to count from (see
+    SEASON_LOG_SLACK_DAYS)."""
+    rows, short = [], []
+    for season in sorted(seasons):
+        lo = _season_start(season)
+        frame = ml_history_store.fetch_window(GOALIE_STARTS_TABLE, GOALIE_LOG_COLUMNS, lo, end, ["date", "game_id"])
+        first_game = ml_history_store.fetch_window(TEAM_TABLE, ["date"], lo, end, ["date"])
+        if frame.empty or first_game.empty:
+            short.append(season)
+            continue
+        gap = datetime.date.fromisoformat(frame["date"].min()) - datetime.date.fromisoformat(first_game["date"].min())
+        if gap.days > SEASON_LOG_SLACK_DAYS:
+            short.append(season)
+            continue
+        frame = frame.astype(object).where(frame.notna(), None)
+        rows.extend(frame.to_dict("records"))
+    return rows, short
+
+
 def marker_rows(source_rows):
     """{date: (games, player_games)} for dates with skater stat lines."""
     games, players = {}, {}
@@ -312,11 +463,49 @@ def _rated(table, columns, lo, hi, key, value_col=None):
     )
 
 
+def _write_starter_lines(dates, end):
+    """The actual starters' lines for ``dates`` (see starter_line_rows)."""
+    seasons = {ml_ledger.season_of(day) for day in dates}
+    log, short = season_goalie_log(seasons, end)
+    if short:
+        print(
+            f"WARNING: ledger sync: goalie box scores for {short} do not start at the season's first game - "
+            "no starter lines (run ledger_job.py --since <season start>)",
+            flush=True,
+        )
+    stored = ml_history_store.fetch_window(
+        GOALIE_SNAPSHOT_TABLE, ["season", "player_id", "date", "games_played"], min(dates), end, ["date", "player_id"]
+    )
+    existing = {
+        (str(r.season), int(r.player_id), r.date): (None if pd.isna(r.games_played) else int(r.games_played))
+        for r in stored.itertuples(index=False)
+    }
+    rows, report = starter_line_rows(log, set(dates), existing)
+    ml_history_store.upsert_rows(GOALIE_SNAPSHOT_TABLE, rows)
+    print(
+        f"starter goalie lines: {report['written']} written, {report['kept']} already stored "
+        f"({report['mismatched']} with a different games played), {report['incomplete']} skipped "
+        "(an earlier game has no goalie decision yet)",
+        flush=True,
+    )
+    if report["mismatched"] or report["incomplete"]:
+        print("WARNING: ledger sync: the goalie box score log looks incomplete - see the line above", flush=True)
+    return report["written"]
+
+
 def sync(through_date, lookback_days=LOOKBACK_DAYS):
     """Mirror the window ending at ``through_date`` into the ledger.
 
     Returns {"skaters", "goalies", "teams", "dates"} counts."""
-    summary = {"skaters": 0, "goalies": 0, "teams": 0, "opp_goalies": 0, "snapshots": 0, "dates": 0}
+    summary = {
+        "skaters": 0,
+        "goalies": 0,
+        "teams": 0,
+        "opp_goalies": 0,
+        "starter_lines": 0,
+        "snapshots": 0,
+        "dates": 0,
+    }
     if ml_history_store.backend() != "sqlite":
         print("ledger sync: the sqlite ledger is not selected - skipping", flush=True)
         return summary
@@ -353,6 +542,7 @@ def sync(through_date, lookback_days=LOOKBACK_DAYS):
     summary["opp_goalies"] = ml_history_store.upsert_rows(
         GOALIE_SNAPSHOT_TABLE, goalie_snapshot_rows(source, snapshots, covered_goalies)
     )
+    summary["starter_lines"] = _write_starter_lines(dates, end)
     summary["snapshots"] = len(snapshots)
     for day, (games, players) in sorted(marker_rows(source).items()):
         ml_history_store.marker_upsert(MARKER_TABLE, {"date": day, "games": games, "player_games": players})

@@ -231,6 +231,14 @@ ADDED_COLUMNS = {
         "proj_pp_unit": "TEXT",
         "proj_lineup_status": "TEXT",
     },
+    # The goalie's box score line, from which ledger_sync.starter_line_rows
+    # rebuilds the actual starter's season-to-date line.
+    "goalie_starts": {
+        "shots_against": "INTEGER",
+        "saves": "INTEGER",
+        "goals_against": "INTEGER",
+        "decision": "TEXT",
+    },
 }
 
 
