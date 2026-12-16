@@ -205,6 +205,10 @@ CREATE TABLE IF NOT EXISTS "goalie_starts" (
     "name" TEXT,
     "started" INTEGER,
     "toi_min" REAL,
+    "shots_against" INTEGER,
+    "saves" INTEGER,
+    "goals_against" INTEGER,
+    "decision" TEXT,
     CONSTRAINT "goalie_starts_pkey" PRIMARY KEY ("game_id", "player_id")
 );
 CREATE INDEX IF NOT EXISTS "goalie_starts_date_idx"

@@ -401,3 +401,16 @@ def test_season_goalie_log_reads_each_season_once():
     # 2021-22's log nor makes it look like it starts late
     assert sorted(r["game_id"] for r in log) == [2021020001, 2022020001]
     assert short == []
+
+
+def test_starter_line_ignores_preseason_games():
+    log = [
+        *_game("2026-10-01", 2026010001, "NYR", [(30, 1, 60.0, 30, 28, 2, "W")]),  # preseason
+        *_game("2026-10-08", 2026020001, "NYR", [(30, 1, 60.0, 30, 29, 1, "W")]),
+        *_game("2026-10-10", 2026020002, "NYR", [(30, 1, 60.0, 30, 30, 0, "W")]),
+    ]
+    rows, report = sync_mod.starter_line_rows(log, {"2026-10-01", "2026-10-08", "2026-10-10"})
+    lines = {r["date"]: r for r in rows}
+    assert set(lines) == {"2026-10-08", "2026-10-10"}  # no line for the preseason start itself
+    assert lines["2026-10-08"]["games_played"] is None  # the opener is his club debut
+    assert lines["2026-10-10"]["games_played"] == 1 and lines["2026-10-10"]["gaa"] == 1.0

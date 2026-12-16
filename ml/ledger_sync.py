@@ -325,6 +325,16 @@ def _season_window(season, end):
     return lo, hi
 
 
+#: NHL game ids are SSSSTTNNNN; type 01 is preseason, which club stats (and
+#: so the reconstructed history) never count.
+PRESEASON = 1
+
+
+def _counts(row):
+    """A regular-season or playoff game, not preseason."""
+    return int(row["game_id"]) // 10_000 % 100 != PRESEASON
+
+
 def _is_appearance(row):
     """A goalie who played: some ice time and a goals-against count (a
     dressed backup who never went in has neither)."""
@@ -344,7 +354,7 @@ def starter_line_rows(log, dates, existing=None):
     * shutouts = wins with no goals against where he was his club's only
       goalie to play (a shared shutout is credited to nobody).
 
-    A club debut gets NULLs, like the history. ``existing`` maps
+    Preseason games are ignored, like the history. A club debut gets NULLs. ``existing`` maps
     (season, player_id, date) to the games_played already stored; those are
     not rewritten, only compared. Returns (rows, report): report counts
     ``written``, ``kept`` (already stored), ``mismatched`` (stored
@@ -352,6 +362,7 @@ def starter_line_rows(log, dates, existing=None):
     his earlier games that season has no decision recorded, so his record
     and shutouts can't be counted)."""
     existing = existing or {}
+    log = [r for r in log if _counts(r)]
     appearances = [r for r in log if _is_appearance(r)]
     played = {}
     for row in appearances:
