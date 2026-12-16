@@ -613,7 +613,7 @@ def main():
             "metadata": {k: v for k, v in metadata.items() if k not in ("promotion",)},
             "promotion": promotion,
         },
-        headline=("heldout_top_pick_hit_rate", "" if hit_rate is None else 100 * hit_rate),
+        headline=("calibration_top_pick_hit_rate", "" if hit_rate is None else 100 * hit_rate),
         note=args.note,
     )
 
