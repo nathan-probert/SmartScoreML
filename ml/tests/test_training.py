@@ -51,13 +51,13 @@ def frame():
 
 
 def test_feature_set_modes_do_not_mutate_the_default():
-    projected = ml_features.feature_set("projected")
-    oracle = ml_features.feature_set("oracle")
-    assert "proj_line_conf" in projected.numeric
-    assert "lineup_unit" in oracle.categorical
+    actual = ml_features.feature_set("actual")
+    assert "lineup_unit" in actual.categorical and "pp_unit" in actual.categorical
+    assert "lineup_unit" not in ml_features.DEFAULT_FEATURES.categorical
     assert ml_features.DEFAULT_FEATURES.all == ml_features.DATASET_FEATURES
-    with pytest.raises(ValueError, match="unknown lineup mode"):
-        ml_features.feature_set("bogus")
+    for retired in ("bogus", "projected", "oracle"):
+        with pytest.raises(ValueError, match="unknown lineup mode"):
+            ml_features.feature_set(retired)
 
 
 def test_encode_maps_unseen_categories_to_nan_on_the_training_vocabulary(frame):

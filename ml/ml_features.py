@@ -10,7 +10,7 @@ the nightly publisher (publish_daily_features.py) and the daily picks run
   * encode / categorise - the model matrix on a training vocabulary
 
 ``FeatureSet`` names which columns a model sees; ``feature_set(lineup)``
-builds the default, projected-lineup or oracle-lineup set without mutating
+builds the default or actual-lineup set without mutating
 module globals.
 """
 
@@ -107,22 +107,20 @@ class FeatureSet:
         return [*self.numeric, *self.categorical]
 
 
-LINEUP_MODES = ("none", "projected", "oracle")
+LINEUP_MODES = ("none", "actual")
 
 
 def feature_set(lineup="none"):
     """The feature set for a lineup mode.
 
-    none      - the deployed default (no lineup units)
-    projected - adds the prior-games projector's units and linemate priors
-    oracle    - adds the actual same-game units (an upper bound, never deployable)
+    none   - the deployed default (no lineup units)
+    actual - adds the lineup units (lineup_unit, pp_unit). Training and
+             backtests always use the actual lineups; only the deployed
+             daily run scores the morning projection.
     """
     numeric = list(NUMERIC_FEATURES)
     categorical = list(CATEGORICAL_FEATURES)
-    if lineup == "projected":
-        numeric += PROJECTED_LINEUP_NUMERIC
-        categorical += PROJECTED_LINEUP_CATEGORICAL
-    elif lineup == "oracle":
+    if lineup == "actual":
         categorical += ["lineup_unit", "pp_unit"]
     elif lineup != "none":
         raise ValueError(f"unknown lineup mode: {lineup}")
@@ -136,33 +134,34 @@ GOALIE_COLUMNS = ["date", "team_abbrev", "gaa", "save_pct", "record", "shutouts"
 
 
 def opposing_goalie_rows(goalies, starters=None):
-    """One goalie row per (date, team_abbrev).
+    """One goalie row per (date, team_abbrev): the goalie who faced the club.
 
-    Default: the row with the most games played (the regular starter), the
-    proxy every deployed model was trained on. With ``starters`` (opt-in),
-    the goalie the box score says actually started wins wherever the ledger
-    recorded one."""
-    has_ids = "player_id" in goalies.columns
-    rows = goalies[[*GOALIE_COLUMNS, "player_id"] if has_ids else GOALIE_COLUMNS].assign(_started=0)
-    if starters is not None and len(starters) and has_ids:
-        started = starters.loc[starters["started"] == 1, ["date", "team_abbrev", "player_id"]].copy()
-        started["date"] = started["date"].astype(str)
-        started["player_id"] = started["player_id"].astype(int)
-        started = started.drop_duplicates().assign(_actual=1)
-        rows = rows.assign(date=rows["date"].astype(str), player_id=rows["player_id"].astype(int)).merge(
-            started, on=["date", "team_abbrev", "player_id"], how="left"
-        )
-        rows["_started"] = rows.pop("_actual").fillna(0).astype(int)
-    rows = rows.sort_values(["_started", "games_played"], kind="stable")
+    Training and backtests pass ``starters`` (ml_data.load_starters) and get
+    the goalie the box score says actually started. A team-date with no
+    recorded starter, or whose starter has no stat row, gets no goalie row,
+    so its opp_* features are NaN; nothing stands in for him.
+
+    The deployed daily run passes no ``starters``: its goalie rows are the
+    projected starters it injected (one per team-date), taken as given."""
+    if starters is None:
+        return goalies[GOALIE_COLUMNS].drop_duplicates(["date", "team_abbrev"], keep="last")
+    if "player_id" not in goalies.columns:
+        raise ValueError("matching the actual starter needs the goalie rows' player_id")
+    started = starters.loc[starters["started"] == 1, ["date", "team_abbrev", "player_id"]].copy()
+    started["date"] = started["date"].astype(str)
+    started["player_id"] = started["player_id"].astype(int)
+    rows = goalies.dropna(subset=["player_id"]).assign(
+        date=lambda f: f["date"].astype(str), player_id=lambda f: f["player_id"].astype(int)
+    )
+    rows = rows.merge(started.drop_duplicates(), on=["date", "team_abbrev", "player_id"], how="inner")
     return rows.drop_duplicates(["date", "team_abbrev"], keep="last")[GOALIE_COLUMNS]
 
 
 def build_frame(players, teams, goalies, source="sqlite", starters=None):
     """Join the three Supabase tables into one row per player per game.
 
-    ``starters`` (load_starters' frame, opt-in) picks the goalie who actually
-    started over the most-games-played proxy wherever the ledger recorded
-    one; team-dates it does not cover keep the proxy."""
+    ``starters`` (load_starters' frame) picks the goalie who actually
+    started; see opposing_goalie_rows. The deployed daily run passes none."""
     if source not in FRAME_SOURCES:
         raise ValueError(f"unknown frame source: {source}")
     players = players.copy()
@@ -218,36 +217,53 @@ def build_frame(players, teams, goalies, source="sqlite", starters=None):
     )
 
     # Opposing goalie. A club plays once a date, so (date, opponent) is one
-    # game; substitutions can still put two rows on one (date, team) - keep the
-    # most experienced ledger, the regular starter's row.
-    goalie_rows = opposing_goalie_rows(goalies, starters)
-    joined = joined.merge(
-        goalie_rows.rename(columns={"team_abbrev": "opp"}),
-        on=["date", "opp"],
-        how="left",
-        validate="many_to_one",
-    )
-
-    joined = joined.rename(
-        columns={
-            "gaa": "opp_gaa",
-            "save_pct": "opp_save_pct",
-            "shutouts": "opp_shutouts",
-            "games_played": "opp_games_played",
-            "record": "opp_record",
-        }
-    )
-    spread = joined["opp_record"].fillna("-").str.split("-", expand=True)
-    joined["opp_wins"] = pd.to_numeric(spread[0], errors="coerce")
-    joined["opp_losses"] = pd.to_numeric(spread[1], errors="coerce")
-    joined["opp_otl"] = pd.to_numeric(spread[2], errors="coerce")
-    joined = joined.drop(columns="opp_record")
+    # game: the actual starter in training and backtests, the projected one
+    # in the deployed daily run.
+    joined = attach_opposing_goalie(joined, opposing_goalie_rows(goalies, starters))
+    if starters is not None:
+        found = joined["opp_gaa"].notna().mean() if len(joined) else 0.0
+        print(f"opposing goalie: actual starter found for {found:.1%} of rows", flush=True)
 
     joined["home"] = joined["home"].astype(float)
     joined["tims"] = pd.to_numeric(joined["tims"], errors="coerce").fillna(0).astype(int)
     joined["scored"] = pd.to_numeric(joined["scored"], errors="coerce")
 
     return joined
+
+
+OPP_GOALIE_FEATURES = [
+    "opp_gaa",
+    "opp_save_pct",
+    "opp_shutouts",
+    "opp_games_played",
+    "opp_wins",
+    "opp_losses",
+    "opp_otl",
+]
+
+
+def attach_opposing_goalie(joined, goalie_rows, prefix="opp_"):
+    """Merge one goalie row per (date, opp) onto the frame as
+    ``{prefix}gaa`` / save_pct / shutouts / games_played / wins / losses / otl."""
+    names = {
+        "gaa": f"{prefix}gaa",
+        "save_pct": f"{prefix}save_pct",
+        "shutouts": f"{prefix}shutouts",
+        "games_played": f"{prefix}games_played",
+        "record": f"{prefix}record",
+    }
+    joined = joined.merge(
+        goalie_rows.rename(columns={"team_abbrev": "opp", **names}),
+        on=["date", "opp"],
+        how="left",
+        validate="many_to_one",
+    )
+    record = f"{prefix}record"
+    spread = joined[record].fillna("--").str.split("-", expand=True).reindex(columns=range(3))
+    joined[f"{prefix}wins"] = pd.to_numeric(spread[0], errors="coerce")
+    joined[f"{prefix}losses"] = pd.to_numeric(spread[1], errors="coerce")
+    joined[f"{prefix}otl"] = pd.to_numeric(spread[2], errors="coerce")
+    return joined.drop(columns=record)
 
 
 def _since_last_goal(history):

@@ -57,6 +57,7 @@ _root = _here.parents[1]
 sys.path.insert(0, str(_here.parent))
 sys.path.insert(1, str(_here.parent))
 
+import ml_data  # noqa: E402
 import ml_features  # noqa: E402  (same directory: the shared feature math)
 import ml_history_store  # noqa: E402
 import ml_ledger  # noqa: E402
@@ -237,7 +238,12 @@ def compute_features(on_date, env, dry=False):
     # slate rows have no box score yet, so pregame_date gives them a
     # placeholder line that never enters their own features.
     derived = ml_features.training_frame(
-        pd.concat([history, today], ignore_index=True), teams, goalies, source="supabase", pregame_date=on_date
+        pd.concat([history, today], ignore_index=True),
+        teams,
+        goalies,
+        source="supabase",
+        starters=ml_data.load_starters(),
+        pregame_date=on_date,
     )
     rows = derived[derived["date"] == on_date].reset_index(drop=True)
     # build_frame renamed team_abbrev -> club / opponent_abbrev -> opp.

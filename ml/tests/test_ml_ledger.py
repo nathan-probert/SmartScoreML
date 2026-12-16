@@ -424,7 +424,7 @@ def test_materialize_tolerates_season_files_older_than_a_table(tmp_path):
     con.close()
 
 
-def test_opposing_goalie_prefers_recorded_starter_when_opted_in():
+def test_opposing_goalie_is_always_the_actual_starter():
     goalies = pd.DataFrame(
         {
             "date": ["2026-11-01", "2026-11-01", "2026-11-02", "2026-11-02"],
@@ -438,13 +438,15 @@ def test_opposing_goalie_prefers_recorded_starter_when_opted_in():
         }
     )
     starters = pd.DataFrame({"date": ["2026-11-01"], "team_abbrev": ["TOR"], "player_id": [31], "started": [1]})
-    regular = model.opposing_goalie_rows(goalies).set_index("date")
-    assert list(regular["gaa"]) == [2.5, 2.5]  # proxy: most games played
     actual = model.opposing_goalie_rows(goalies, starters).set_index("date")
     assert actual.loc["2026-11-01", "gaa"] == 3.1  # the backup who actually started
-    assert actual.loc["2026-11-02", "gaa"] == 2.5  # no record that day: proxy stands
-    # frames without goalie ids (the live publish path) keep the proxy
-    assert list(model.opposing_goalie_rows(goalies.drop(columns="player_id"), starters)["gaa"]) == [2.5, 2.5]
+    # no recorded starter that day: no goalie at all, never a most-games stand-in
+    assert "2026-11-02" not in actual.index
+    with pytest.raises(ValueError, match="player_id"):
+        model.opposing_goalie_rows(goalies.drop(columns="player_id"), starters)
+    # the deployed daily run passes its projected starter (one row per team-date) as given
+    projected = goalies[goalies["player_id"] == 31].drop(columns="player_id")
+    assert list(model.opposing_goalie_rows(projected)["gaa"]) == [3.1, 3.1]
 
 
 @pytest.mark.usefixtures("store")

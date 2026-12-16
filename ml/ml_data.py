@@ -119,13 +119,12 @@ def load_frames(env, refresh=False):
 
 def load_starters():
     """The goalie_starts ledger (date, team_abbrev, player_id, started) the
-    nightly backfill writes from the box score's starter flag. Only the
-    sqlite ledger carries it; any other backend yields an empty frame, so
-    build_frame falls back to the most-games-played proxy everywhere."""
+    nightly ledger job copies from the box score's starter flag. Training and
+    backtests always use the actual starter, so only the sqlite ledger
+    (``use_ledger``) can feed them."""
     columns = ["date", "team_abbrev", "player_id", "started"]
     if ml_history_store.backend() != "sqlite":
-        print("goalie starters: the sqlite ledger is not selected - using the regular-starter proxy", flush=True)
-        return pd.DataFrame(columns=columns)
+        raise RuntimeError("goalie starters live only in the sqlite ledger: train with the ledger (ml_data.use_ledger)")
     frame = ml_history_store.fetch_window(
         GOALIE_STARTS_TABLE, columns=columns, lo="0000-01-01", hi="9999-12-31", order_cols=["date"]
     )
