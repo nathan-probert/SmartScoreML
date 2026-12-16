@@ -24,6 +24,10 @@ on:
         description: 'Slate date for the features, YYYY-MM-DD (default: tomorrow in ET)'
         required: false
         default: ''
+      since:
+        description: 'Ledger backfill: first game date to re-copy, YYYY-MM-DD (default: the last 7 days)'
+        required: false
+        default: ''
       dry:
         description: 'Dry run: no ledger upload, no feature publish'
         type: boolean
@@ -55,9 +59,11 @@ jobs:
       - name: Copy yesterday's games into the ledger
         env:
           DRY: ${{ inputs.dry }}
+          SINCE: ${{ inputs.since }}
         run: |
           ARGS=()
           if [ "${DRY}" == "true" ]; then ARGS+=(--dry); fi
+          if [ -n "${SINCE}" ]; then ARGS+=(--since "${SINCE}"); fi
           uv run --frozen python ml/ledger_job.py "${ARGS[@]}"
 
   features:
