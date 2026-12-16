@@ -19,7 +19,7 @@ Owner rules this script implements (docs/ml-picks-runbook.md):
     date's rows after that day's games end and the publish runs, so a
     missing recent day is NORMAL: the run prints ONE warning and continues;
   * the 14 shot/TOI features for today's rows are recomputed EXACTLY by the
-    SAME pandas core model.shot_features_from_games (imported, never forked)
+    SAME pandas core ml_features.shot_features_from_games (imported, never forked)
     over the PUBLISHED per-game record in Supabase (the stage-2 raw columns
     game_goals/game_shots/game_toi_min on Player-Snapshots-backtrack-prod,
     added by 20261027_add_per_game_raw_columns_player_snapshots_backtrack.sql)
@@ -136,15 +136,15 @@ import boto3
 import numpy as np
 import pandas as pd
 
-# model.py ships in this same backtrack directory; config/utility live one
+# ml_features.py ships in this same directory; config/utility live one
 # tree up in smartscore/ - the SAME modules the handler imported, just
 # reached through the repo layout instead of a container image.
 _here = Path(__file__).resolve()
 _root = _here.parents[1]
 sys.path.insert(0, str(_here.parent))
 sys.path.insert(1, str(_here.parent))
+import ml_features  # noqa: E402  (same directory: the shared feature math)
 import ml_ledger  # noqa: E402  (same directory: the per-season ledger files + the shared season rule)
-import model  # noqa: E402
 import publish_daily_features  # noqa: E402  (same directory: the nightly publisher's published column list)
 from ml_config import ENV, SUPABASE_ADMIN_CLIENT  # noqa: E402
 from team_map import TEAM_ABBREV_TO_PLACE  # noqa: E402
@@ -672,7 +672,7 @@ def _merge_features(today, features, on_date):
         "club",
         "opp",
         "ppg",
-        *model.SHOT_FEATURES,
+        *ml_features.SHOT_FEATURES,
         *publish_daily_features.STREAK_COLUMNS,
     ]
     today = today.drop(
@@ -738,7 +738,7 @@ def load_prediction_tables(source_env, on_date):
 
 def encode_frame(bundle, frame):
     """Rebuild the training encoding for prediction rows: same column ORDER
-    and the artifact's category vocabulary - exactly what model.categorise
+    and the artifact's category vocabulary - exactly what ml_features.categorise
     produced on the training fold."""
     today = frame.copy()
     x = pd.DataFrame(index=today.index)
@@ -756,7 +756,7 @@ def encode_frame(bundle, frame):
 def ensemble_scores(bundle, frame):
     """Per-model scores + the ensemble mean of within-group rank percentiles.
 
-    Exactly model.run_folds' rule: predict each member, fillna(0), rank
+    Exactly ml_eval.run_folds' rule: predict each member, fillna(0), rank
     percentile within (date, tims), average hgb+lgbm+logreg. The ranker is
     exported for traceability but excluded (the measured result is the
     3-member ensemble).
@@ -839,7 +839,7 @@ def site_top_picks(sim):
     probability) among the group's non-injured members.
 
     Rows whose prob is NaN (a player-side column genuinely missing) cannot be
-    ranked and are skipped, mirroring model.daily_picks' NaN handling; a group
+    ranked and are skipped, mirroring ml_eval.daily_picks' NaN handling; a group
     whose every member is NaN produces no pick.
     """
     picks = []
@@ -1386,14 +1386,14 @@ def run(event=None, context=None):
     # _merge_features onto today - extract them in the same shape the merge
     # below consumes (build_frame's own published columns are replaced with
     # these; same values, one source of truth: the published feature row).
-    shot_block = today[["date", "player_id", *model.SHOT_FEATURES]].copy()
-    frame = model.build_frame(players, teams, goalies, source="supabase")
-    frame = frame.drop(columns=model.SHOT_FEATURES, errors="ignore").merge(
+    shot_block = today[["date", "player_id", *ml_features.SHOT_FEATURES]].copy()
+    frame = ml_features.build_frame(players, teams, goalies, source="supabase")
+    frame = frame.drop(columns=ml_features.SHOT_FEATURES, errors="ignore").merge(
         shot_block, on=["date", "player_id"], how="left", validate="many_to_one"
     )
     # prevN/rest came published; the same-day projected-units merge and the
     # rank percentiles are all that is left to compute here.
-    frame = model.add_rank_features(model.add_projected_lineup_features(frame))
+    frame = ml_features.add_rank_features(ml_features.add_projected_lineup_features(frame))
     frame = frame[frame["date"].astype(str) == on_date].reset_index(drop=True)
     if not set(bundle["all_features"]).issubset(frame.columns):
         missing = [c for c in bundle["all_features"] if c not in frame.columns]

@@ -31,7 +31,7 @@ big table. If this script did not run (or failed), the run warns and falls
 back per player to that player's last published feature row (the same
 warn-and-continue doctrine as a missing backfill day).
 
-The math is NOT forked: step 3 runs model.build_frame / add_derived /
+The math is NOT forked: step 3 runs ml_features.build_frame / add_derived /
 shot_features_from_games verbatim over ledger data - the publisher only
 builds the synthetic pre-game rows from the schedule, which is the one
 input the run's morning path gets from the live snapshot instead.
@@ -57,9 +57,9 @@ _root = _here.parents[1]
 sys.path.insert(0, str(_here.parent))
 sys.path.insert(1, str(_here.parent))
 
+import ml_features  # noqa: E402  (same directory: the shared feature math)
 import ml_history_store  # noqa: E402
 import ml_ledger  # noqa: E402
-import model  # noqa: E402
 import nhl_client  # noqa: E402
 from ml_config import SUPABASE_ADMIN_CLIENT  # noqa: E402
 
@@ -239,8 +239,8 @@ def compute_features(on_date, env, dry=False):
     latest_ppg = history.sort_values("date").groupby("player_id").tail(1)[["player_id", "ppg"]]
     today = today.merge(latest_ppg, on="player_id", how="left", validate="one_to_one")
 
-    frame = model.build_frame(pd.concat([history, today], ignore_index=True), teams, goalies, source="supabase")
-    derived = model.add_derived(frame, teams, source="supabase")
+    frame = ml_features.build_frame(pd.concat([history, today], ignore_index=True), teams, goalies, source="supabase")
+    derived = ml_features.add_derived(frame, teams, source="supabase")
     rows = derived[derived["date"] == on_date].reset_index(drop=True)
     # build_frame renamed team_abbrev -> club / opponent_abbrev -> opp.
     columns = [
@@ -250,7 +250,7 @@ def compute_features(on_date, env, dry=False):
         "club",
         "opp",
         "ppg",
-        *model.SHOT_FEATURES,
+        *ml_features.SHOT_FEATURES,
         *STREAK_COLUMNS,
     ]
     missing = [col for col in columns if col not in rows.columns]
@@ -343,7 +343,7 @@ GOALIE_FETCH_COLUMNS = [
 def ledger_history(on_date):
     """The FULL prior history from the materialized working ledger
     (strictly before the pick date - the prior-games context), read the
-    model.fetch_table way: one ordered SELECT, no month-window paging (a
+    ml_data.fetch_table way: one ordered SELECT, no month-window paging (a
     local index has no PostgREST statement timeout to dodge).
 
     Full history ON PURPOSE: career_games / career_goals_pg /
@@ -364,7 +364,7 @@ def ledger_history(on_date):
 def shot_block_from_history(on_date, player_ids, history):
     """The 14 shot/TOI features for ``on_date``, computed EXACTLY from the
     materialized Storage ledger - the shared pandas core
-    (model.shot_features_from_games - imported, never forked) over the
+    (ml_features.shot_features_from_games - imported, never forked) over the
     published per-game record (the stage-2 raw columns game_goals /
     game_shots / game_toi_min), plus ONE synthetic pre-game row per player
     (its own zeros can never enter its features - every definition is
@@ -402,9 +402,9 @@ def shot_block_from_history(on_date, player_ids, history):
             "toi": 0,
         }
     )
-    block = model.shot_features_from_games(pd.concat([games, synthetic], ignore_index=True))
+    block = ml_features.shot_features_from_games(pd.concat([games, synthetic], ignore_index=True))
     block = block[block["date"] == on_date].reset_index(drop=True)
-    missing = [col for col in model.SHOT_FEATURES if col not in block.columns]
+    missing = [col for col in ml_features.SHOT_FEATURES if col not in block.columns]
     if missing:
         raise RuntimeError(f"shot-block core produced no column(s) {missing} for {on_date}")
     return block

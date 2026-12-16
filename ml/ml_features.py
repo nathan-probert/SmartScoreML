@@ -1,0 +1,626 @@
+"""Feature engineering: one row per player per game, every column pre-game.
+
+The single home of the feature math. Training (model.py / train_export.py),
+the nightly publisher (publish_daily_features.py) and the daily picks run
+(run_daily_picks.py) all build their frames with these functions:
+
+  * build_frame        - join players, own-team rates and the opposing goalie
+  * add_history_features - past-games context (streaks, rest, shot/TOI block)
+  * add_rank_features  - same-day percentiles within each tims group
+  * encode / categorise - the model matrix on a training vocabulary
+
+``FeatureSet`` names which columns a model sees; ``feature_set(lineup)``
+builds the default, projected-lineup or oracle-lineup set without mutating
+module globals.
+"""
+
+from dataclasses import dataclass
+
+import numpy as np
+import pandas as pd
+
+import ml_data
+from lineup_project import project as project_lineups
+
+# Where the frame's shot/TOI block and club identity come from. "sqlite"
+# computes them from the raw store via shot_features()/club_map(); "supabase"
+# reads the columns already on the ledger's snapshot rows (the path the
+# nightly publisher and the deployed artifact use).
+FRAME_SOURCES = ("sqlite", "supabase")
+
+SHOT_FEATURES = [
+    "sd_shots_pg",
+    "sd_goals_pg",
+    "sd_toi_pg",
+    "sd_sh_pct",
+    "r5_shots_pg",
+    "r5_goals_pg",
+    "r10_shots_pg",
+    "r10_goals_pg",
+    "r10_toi_pg",
+    "ewm_goals",
+    "ewm_shots",
+    "career_games",
+    "career_goals_pg",
+    "career_shots_pg",
+]
+
+NUMERIC_FEATURES = [
+    "gpg",
+    "five_gpg",
+    "ppg",
+    "hgpg",
+    "hppg",
+    "tgpg",
+    "otga",
+    "otshga",
+    "home",
+    "opp_gaa",
+    "opp_save_pct",
+    "opp_shutouts",
+    "opp_games_played",
+    "opp_wins",
+    "opp_losses",
+    "opp_otl",
+    # V2 relative-context features (all pre-game, see add_derived).
+    "rank_gpg",
+    "rank_hgpg",
+    "rank_five_gpg",
+    "rank_ppg",
+    "prev2_goals",
+    "prev3_goals",
+    "games_since_goal",
+    "days_since_game",
+    "club_rest_days",
+    "opp_rest_days",
+] + SHOT_FEATURES
+
+CATEGORICAL_FEATURES = ["lineup_position_group", "tims"]
+
+PROJECTED_LINEUP_CATEGORICAL = ["proj_lineup_unit_b", "proj_pp_unit_b"]
+PROJECTED_LINEUP_NUMERIC = [
+    "proj_line_conf",
+    "proj_pp_conf",
+    "linemate_prior_gpg_mean",
+    "linemate_prior_ppg_mean",
+    "pp_unit_prior_ppg_mean",
+    "line_intact",
+]
+
+DATASET_FEATURES = NUMERIC_FEATURES + CATEGORICAL_FEATURES
+
+
+@dataclass(frozen=True)
+class FeatureSet:
+    """The ordered columns a model is fitted on."""
+
+    numeric: tuple
+    categorical: tuple
+
+    @property
+    def all(self):
+        return [*self.numeric, *self.categorical]
+
+
+LINEUP_MODES = ("none", "projected", "oracle")
+
+
+def feature_set(lineup="none"):
+    """The feature set for a lineup mode.
+
+    none      - the deployed default (no lineup units)
+    projected - adds the prior-games projector's units and linemate priors
+    oracle    - adds the actual same-game units (an upper bound, never deployable)
+    """
+    numeric = list(NUMERIC_FEATURES)
+    categorical = list(CATEGORICAL_FEATURES)
+    if lineup == "projected":
+        numeric += PROJECTED_LINEUP_NUMERIC
+        categorical += PROJECTED_LINEUP_CATEGORICAL
+    elif lineup == "oracle":
+        categorical += ["lineup_unit", "pp_unit"]
+    elif lineup != "none":
+        raise ValueError(f"unknown lineup mode: {lineup}")
+    return FeatureSet(tuple(numeric), tuple(categorical))
+
+
+DEFAULT_FEATURES = feature_set()
+
+
+GOALIE_COLUMNS = ["date", "team_abbrev", "gaa", "save_pct", "record", "shutouts", "games_played"]
+
+
+def opposing_goalie_rows(goalies, starters=None):
+    """One goalie row per (date, team_abbrev).
+
+    Default: the row with the most games played (the regular starter), the
+    proxy every deployed model was trained on. With ``starters`` (opt-in),
+    the goalie the box score says actually started wins wherever the ledger
+    recorded one."""
+    has_ids = "player_id" in goalies.columns
+    rows = goalies[[*GOALIE_COLUMNS, "player_id"] if has_ids else GOALIE_COLUMNS].assign(_started=0)
+    if starters is not None and len(starters) and has_ids:
+        started = starters.loc[starters["started"] == 1, ["date", "team_abbrev", "player_id"]].copy()
+        started["date"] = started["date"].astype(str)
+        started["player_id"] = started["player_id"].astype(int)
+        started = started.drop_duplicates().assign(_actual=1)
+        rows = rows.assign(date=rows["date"].astype(str), player_id=rows["player_id"].astype(int)).merge(
+            started, on=["date", "team_abbrev", "player_id"], how="left"
+        )
+        rows["_started"] = rows.pop("_actual").fillna(0).astype(int)
+    rows = rows.sort_values(["_started", "games_played"], kind="stable")
+    return rows.drop_duplicates(["date", "team_abbrev"], keep="last")[GOALIE_COLUMNS]
+
+
+def build_frame(players, teams, goalies, source="sqlite", starters=None):
+    """Join the three Supabase tables into one row per player per game.
+
+    ``starters`` (load_starters' frame, opt-in) picks the goalie who actually
+    started over the most-games-played proxy wherever the ledger recorded
+    one; team-dates it does not cover keep the proxy."""
+    if source not in FRAME_SOURCES:
+        raise ValueError(f"unknown frame source: {source}")
+    players = players.copy()
+    teams = teams.copy()
+    goalies = goalies.copy()
+    for copy in (players, teams, goalies):
+        copy["date"] = copy["date"].astype(str)
+        if "season" in copy:
+            # CSV round-trips parse 20232024 as int64; keep it text like the DB.
+            copy["season"] = copy["season"].astype("Int64").astype(str)
+    # The player table carries tgpg / otga / otshga as null placeholders, moved
+    # to Team-Stats at its own grain. Drop them so the merge owns the names.
+    players = players.drop(columns=["tgpg", "otga", "otshga"], errors="ignore")
+
+    if source == "supabase":
+        # Club and opponent identity is published on the snapshot rows (the
+        # shot-columns migration) - club := team_abbrev, opp := opponent_abbrev.
+        # Never derive it from team_name: the place name collapses both New
+        # York clubs. season is not a snapshot column; the team-stats join
+        # below carries it in (one team season per (date, club) - the same
+        # values club_map() would have supplied from player_games).
+        missing = sorted({"team_abbrev", "opponent_abbrev"} - set(players.columns))
+        if missing:
+            raise RuntimeError(
+                f"source=supabase but player snapshot lacks {missing}; "
+                "the shot-columns migration/backfill has not run for this env"
+            )
+        players = players.rename(columns={"team_abbrev": "club", "opponent_abbrev": "opp"})
+        players = players.merge(
+            teams[["date", "team_abbrev", "season"]].rename(columns={"team_abbrev": "club"}),
+            on=["date", "club"],
+            how="left",
+            validate="many_to_one",
+        )
+        players["season"] = players["season"].astype("Int64").astype(str)
+    else:
+        # Club and opponent identity per (date, player_id), from the raw store.
+        players = players.merge(
+            ml_data.club_map(),
+            on=["date", "player_id"],
+            how="left",
+            validate="many_to_one",
+        )
+
+    # Own-team rates. A club plays at most once a date, so (date, club) is one
+    # team row despite the PK carrying game_id.
+    own = teams[["date", "team_abbrev", "tgpg", "otga", "otshga"]]
+    joined = players.merge(
+        own.rename(columns={"team_abbrev": "club"}),
+        on=["date", "club"],
+        how="left",
+        validate="many_to_one",
+    )
+
+    # Opposing goalie. A club plays once a date, so (date, opponent) is one
+    # game; substitutions can still put two rows on one (date, team) - keep the
+    # most experienced ledger, the regular starter's row.
+    goalie_rows = opposing_goalie_rows(goalies, starters)
+    joined = joined.merge(
+        goalie_rows.rename(columns={"team_abbrev": "opp"}),
+        on=["date", "opp"],
+        how="left",
+        validate="many_to_one",
+    )
+
+    joined = joined.rename(
+        columns={
+            "gaa": "opp_gaa",
+            "save_pct": "opp_save_pct",
+            "shutouts": "opp_shutouts",
+            "games_played": "opp_games_played",
+            "record": "opp_record",
+        }
+    )
+    spread = joined["opp_record"].fillna("-").str.split("-", expand=True)
+    joined["opp_wins"] = pd.to_numeric(spread[0], errors="coerce")
+    joined["opp_losses"] = pd.to_numeric(spread[1], errors="coerce")
+    joined["opp_otl"] = pd.to_numeric(spread[2], errors="coerce")
+    joined = joined.drop(columns="opp_record")
+
+    joined["home"] = joined["home"].astype(float)
+    joined["tims"] = pd.to_numeric(joined["tims"], errors="coerce").fillna(0).astype(int)
+    joined["scored"] = pd.to_numeric(joined["scored"], errors="coerce")
+
+    return joined
+
+
+def _since_last_goal(history):
+    """Consecutive past games without a goal, per player, capped at 15.
+
+    ``history`` is the shift(1)ed scored series of one player, so value i is
+    the label of the game immediately before feature row i. Never scored
+    inside the coverage window -> NaN (mostly depth defencemen; NaN is the
+    honest signal and HGB splits on it natively).
+    """
+    out = np.empty(len(history), dtype=float)
+    streak = 0.0
+    seen = False
+    for i, value in enumerate(history):
+        if value == 1:
+            streak = 0.0
+            seen = True
+        elif seen:
+            streak = min(streak + 1.0, 15.0)
+        out[i] = streak if seen else np.nan
+    return pd.Series(out, index=history.index)
+
+
+def _toi_minutes(series):
+    """toi -> minutes float: 'MM:SS' strings parse to m + s/60; numeric
+    passthrough (the reconstructed-history path supplies minutes already).
+    Same parsing shot_features always ran, split out so both the raw-store
+    path and the reconstructed-history path share it verbatim."""
+
+    def _parse(value):
+        if isinstance(value, str) and ":" in value:
+            minutes, seconds = str(value).split(":")[0], str(value).split(":")[1]
+            return int(minutes) + int(seconds) / 60
+        if isinstance(value, str):
+            return np.nan
+        return float(value) if value is not None and not pd.isna(value) else np.nan
+
+    return series.apply(_parse)
+
+
+def shot_features_from_games(games):
+    """Prior-games-only shot / TOI / shooting-talent block - the pandas core.
+
+    Single source of truth for the 14 SHOT_FEATURES: consumed BOTH by
+    ``shot_features`` (local raw store path - ``player_games`` straight from
+    data/raw_nhl.sqlite) and by run_daily_picks' live path
+    (shot_block_from_history - a per-game series reconstructed from the
+    published Player-Snapshots-backtrack raw columns). ``games`` needs exactly the columns the
+    raw query selects: player_id, date, season, goals, shots, toi - one row
+    per player per game, any prior-games-agnostic ordering (it is re-sorted
+    here). Every column is an aggregate over that player's *strictly earlier*
+    games: season-to-date (prefix sums minus the current row), last-5/10,
+    exponentially weighted, and career-to-date. The current game's own line
+    is never part of any feature, which keeps the block pre-game and
+    fold-safe.
+    """
+    games = games.copy()
+    games["date"] = games["date"].astype(str)
+    games["season"] = games["season"].astype("Int64").astype(str)
+    games = games.sort_values(["player_id", "date", "season"]).reset_index(drop=True)
+    games["shots"] = pd.to_numeric(games["shots"], errors="coerce")
+    games["goals"] = pd.to_numeric(games["goals"], errors="coerce")
+    games["toi_min"] = _toi_minutes(games["toi"])
+
+    season_group = games.groupby(["player_id", "season"], sort=False)
+    prior_games = season_group.cumcount()
+    goals_before = season_group["goals"].cumsum() - games["goals"]
+    shots_before = season_group["shots"].cumsum() - games["shots"]
+    toi_before = season_group["toi_min"].cumsum() - games["toi_min"]
+    games["sd_goals_pg"] = goals_before / prior_games.replace(0, np.nan)
+    games["sd_shots_pg"] = shots_before / prior_games.replace(0, np.nan)
+    games["sd_toi_pg"] = toi_before / prior_games.replace(0, np.nan)
+    games["sd_sh_pct"] = goals_before / shots_before.replace(0, np.nan)
+
+    player_group = games.groupby("player_id", sort=False)
+    for window in (5, 10):
+        games[f"r{window}_shots_pg"] = player_group["shots"].transform(
+            lambda series: series.shift(1).rolling(window, min_periods=1).mean()
+        )
+        games[f"r{window}_goals_pg"] = player_group["goals"].transform(
+            lambda series: series.shift(1).rolling(window, min_periods=1).mean()
+        )
+    games["r10_toi_pg"] = player_group["toi_min"].transform(
+        lambda series: series.shift(1).rolling(10, min_periods=1).mean()
+    )
+    games["ewm_goals"] = player_group["goals"].transform(
+        lambda series: series.shift(1).ewm(halflife=5, min_periods=1).mean()
+    )
+    games["ewm_shots"] = player_group["shots"].transform(
+        lambda series: series.shift(1).ewm(halflife=5, min_periods=1).mean()
+    )
+    games["career_games"] = player_group.cumcount()
+    games["career_goals_pg"] = player_group["goals"].transform(lambda series: series.shift(1).expanding().mean())
+    games["career_shots_pg"] = player_group["shots"].transform(lambda series: series.shift(1).expanding().mean())
+    cols = ["date", "player_id"] + SHOT_FEATURES
+    return games[cols]
+
+
+def shot_features():
+    """The shot/TOI block from the raw store (the local training path).
+
+    Reads ``player_games`` (ml_data.raw_player_games) and hands the rows to
+    the shared pandas core (``shot_features_from_games``) - the SAME function
+    the nightly publisher feeds its ledger history, so the two paths cannot
+    drift. See that function for the feature definitions.
+    """
+    return shot_features_from_games(ml_data.raw_player_games())
+
+
+def projected_lineup_features(frame):
+    """Method-b projected units + prior-only linemate quality.
+
+    ``lineup_project.project`` supplies the a/b/c projections; this wrapper
+    keeps method b and computes line/PP mate means from the projected groups
+    using the frame's pre-game gpg/ppg. ``line_intact`` compares the projected
+    forward trio set with the player's previous-game actual trio.
+    """
+    source = frame.rename(columns={"club": "team"})[
+        [
+            "date",
+            "player_id",
+            "team",
+            "season",
+            "lineup_position_group",
+            "lineup_unit",
+            "pp_unit",
+        ]
+    ]
+    projection = project_lineups(source)
+    projected = projection[
+        [
+            "date",
+            "player_id",
+            "proj_lineup_unit_b",
+            "proj_pp_unit_b",
+            "proj_line_confidence_b",
+            "proj_pp_confidence_b",
+        ]
+    ].rename(
+        columns={
+            "proj_line_confidence_b": "proj_line_conf",
+            "proj_pp_confidence_b": "proj_pp_conf",
+        }
+    )
+    merged = (
+        frame.merge(projected, on=["date", "player_id"], how="left", validate="many_to_one")
+        .sort_values(["player_id", "date"])
+        .reset_index(drop=True)
+    )
+
+    n = len(merged)
+    pos = merged["lineup_position_group"].to_numpy(dtype=object)
+    gpg = pd.to_numeric(merged["gpg"], errors="coerce").to_numpy(dtype=float)
+    ppg = pd.to_numeric(merged["ppg"], errors="coerce").to_numpy(dtype=float)
+    date = merged["date"].to_numpy(dtype=object)
+    club = merged["club"].to_numpy(dtype=object)
+    unit = merged["lineup_unit"].to_numpy(dtype=object)
+    proj_u = merged["proj_lineup_unit_b"].to_numpy(dtype=object)
+    proj_p = merged["proj_pp_unit_b"].to_numpy(dtype=object)
+    pid = merged["player_id"].to_numpy()
+
+    line_gpg = np.full(n, np.nan)
+    line_ppg = np.full(n, np.nan)
+    pp_ppg = np.full(n, np.nan)
+    proj_frame = pd.DataFrame({"date": date, "club": club, "unit": proj_u})
+    proj_indices = proj_frame.groupby(["date", "club", "unit"], sort=False).indices
+    for (_, _, group_unit), group_idx in proj_indices.items():
+        if pd.isna(group_unit):
+            continue
+        for row in group_idx:
+            others = [other for other in group_idx if other != row and pos[other] == pos[row]]
+            if others:
+                line_gpg[row] = np.nanmean(gpg[others])
+                line_ppg[row] = np.nanmean(ppg[others])
+
+    pp_frame = pd.DataFrame({"date": date, "club": club, "unit": proj_p})
+    pp_indices = pp_frame.groupby(["date", "club", "unit"], sort=False).indices
+    for (_, _, group_unit), group_idx in pp_indices.items():
+        if pd.isna(group_unit):
+            continue
+        for row in group_idx:
+            others = [other for other in group_idx if other != row]
+            if others:
+                pp_ppg[row] = np.nanmean(ppg[others])
+
+    actual_sets = {}
+    for (day, team, group_unit), idxs in merged.groupby(["date", "club", "lineup_unit"], sort=False).indices.items():
+        if pd.notna(group_unit):
+            actual_sets[(day, team, group_unit)] = set(pid[idxs])
+    proj_sets = {}
+    for (day, team, group_unit), idxs in proj_indices.items():
+        if pd.notna(group_unit):
+            proj_sets[(day, team, group_unit)] = set(pid[idxs])
+
+    previous = np.full(n, -1, dtype=int)
+    for _, positions in merged.groupby("player_id", sort=False).indices.items():
+        for earlier, later in zip(positions[:-1], positions[1:]):
+            previous[later] = earlier
+    intact = np.zeros(n, dtype=float)
+    for row in range(n):
+        prev = previous[row]
+        if prev < 0 or pd.isna(proj_u[row]):
+            continue
+        prev_unit = unit[prev]
+        if pd.isna(prev_unit) or not str(prev_unit).startswith("F"):
+            continue
+        if not str(proj_u[row]).startswith("F"):
+            continue
+        old = actual_sets.get((date[prev], club[prev], prev_unit))
+        new = proj_sets.get((date[row], club[row], proj_u[row]))
+        intact[row] = int(old is not None and old == new)
+
+    return pd.DataFrame(
+        {
+            "date": date,
+            "player_id": pid,
+            "proj_lineup_unit_b": proj_u,
+            "proj_pp_unit_b": proj_p,
+            "proj_line_conf": merged["proj_line_conf"].to_numpy(),
+            "proj_pp_conf": merged["proj_pp_conf"].to_numpy(),
+            "linemate_prior_gpg_mean": line_gpg,
+            "linemate_prior_ppg_mean": line_ppg,
+            "pp_unit_prior_ppg_mean": pp_ppg,
+            "line_intact": intact,
+        }
+    )
+
+
+def add_derived(frame, teams, source="sqlite"):
+    """V2 features layered onto the joined frame. Everything stays pre-game.
+
+    Composed of add_history_features (prevN/rest/shot block - the half the
+    nightly publisher precomputes into ML-Daily-Features) then
+    add_rank_features (the same-day percentiles, always computed live).
+    Training runs the whole composition; the daily run's small-table path
+    runs ONLY add_rank_features - the history half arrives published."""
+    return add_rank_features(add_history_features(frame, teams, source=source))
+
+
+def add_history_features(frame, teams, source="sqlite"):
+    """The history-derived half of add_derived: past-games context only.
+
+    * prevN_goals / games_since_goal - past scored labels shifted one row per
+      player, strictly earlier games only.
+    * days_since_game (per player), club_rest_days / opp_rest_days (per club)
+    * shot-* / rN_* / ewm_* / career_* - prior-games-only shot, TOI and
+      shooting-talent block from the raw boxscore store (see shot_features);
+      never includes the current game's line.
+    """
+    frame = frame.sort_values(["player_id", "date"]).reset_index(drop=True)
+    n_rows = len(frame)
+    player = frame.groupby("player_id", sort=False)
+
+    shifted_label = player["scored"].shift(1)
+    for window in (2, 3):
+        frame[f"prev{window}_goals"] = shifted_label.groupby(frame["player_id"], sort=False).transform(
+            lambda series: series.rolling(window, min_periods=1).sum()
+        )
+    frame["games_since_goal"] = shifted_label.groupby(frame["player_id"], sort=False).transform(_since_last_goal)
+    frame["days_since_game"] = (pd.to_datetime(frame["date"]) - pd.to_datetime(player["date"].shift(1))).dt.days
+
+    # Rest per club appearance; a club's rate context already carried its own
+    # table rows, the rest days are what the player rows were missing.
+    schedule = (
+        teams[["date", "team_abbrev"]]
+        .drop_duplicates(["date", "team_abbrev"])
+        .sort_values(["team_abbrev", "date"])
+        .reset_index(drop=True)
+    )
+    rest = schedule.groupby("team_abbrev", sort=False)["date"].transform(
+        lambda series: (pd.to_datetime(series) - pd.to_datetime(series.shift(1))).dt.days
+    )
+    schedule = schedule.assign(rest_days=rest)
+
+    frame = frame.merge(
+        schedule[["date", "team_abbrev", "rest_days"]].rename(columns={"team_abbrev": "club"}),
+        on=["date", "club"],
+        how="left",
+        validate="many_to_one",
+    )
+    frame = frame.rename(columns={"rest_days": "club_rest_days"})
+    opp_rest = schedule[["date", "team_abbrev", "rest_days"]].rename(
+        columns={"team_abbrev": "opp", "rest_days": "opp_rest_days"}
+    )
+    frame = frame.merge(
+        opp_rest,
+        on=["date", "opp"],
+        how="left",
+        validate="many_to_one",
+    )
+
+    # Prior-games-only shot / TOI / shooting block. On the sqlite path it is
+    # computed from the raw boxscore layer; on the supabase path the same
+    # columns were published on the snapshot rows (shot-columns migration),
+    # so the merge is skipped - the frame already carries them.
+    if source == "supabase":
+        missing = sorted(set(SHOT_FEATURES) - set(frame.columns))
+        if missing:
+            raise RuntimeError(
+                f"source=supabase but snapshot rows lack {missing}; "
+                "the shot-columns backfill has not populated this env"
+            )
+    else:
+        # The snapshot rows may already carry the published shot columns (the
+        # shot-columns backfill writes them); the sqlite source computes the
+        # block itself, so never merge onto its own names.
+        frame = frame.drop(columns=SHOT_FEATURES, errors="ignore")
+        frame = frame.merge(
+            shot_features(),
+            on=["date", "player_id"],
+            how="left",
+            validate="many_to_one",
+        )
+
+    # V9 stage 2: method-b projected units + prior-only linemate quality.
+    frame = add_projected_lineup_features(frame)
+
+    if len(frame) != n_rows:
+        raise RuntimeError(f"add_history_features changed row count: {n_rows} -> {len(frame)}")
+    suffixes = [col for col in frame.columns if col.endswith(("_x", "_y"))]
+    if suffixes:
+        raise RuntimeError(f"add_history_features leaked merge suffix columns: {suffixes}")
+    return frame
+
+
+def add_projected_lineup_features(frame):
+    """The V9 stage-2 projected-units merge, split out of
+    add_history_features so the daily run's small-table path can run it
+    too: the same-day linemate priors need only the day's own rows (lineup
+    units + rates live on the live snapshot rows), never the history."""
+    # V9 stage 2: method-b projected units + prior-only linemate quality.
+    return frame.merge(
+        projected_lineup_features(frame),
+        on=["date", "player_id"],
+        how="left",
+        validate="many_to_one",
+    )
+
+
+def add_rank_features(frame):
+    """The same-day half of add_derived: rank_* percentiles of the four
+    rates within the day's tims group. Only that day's pre-game stats enter
+    the ranking, and a date-blocked fold holds the whole slate out
+    together, so no train row ever contributes to a test row's rank."""
+    n_rows = len(frame)
+    # Within (date, tims group) percentiles of the four rates.
+    groups = frame[frame["tims"].isin([1, 2, 3])]
+    for col in ("gpg", "hgpg", "five_gpg", "ppg"):
+        frame[f"rank_{col}"] = groups.groupby(["date", "tims"])[col].rank(pct=True)
+
+    if len(frame) != n_rows:
+        raise RuntimeError(f"add_rank_features changed row count: {n_rows} -> {len(frame)}")
+    return frame
+
+
+def vocabulary(frame, features=DEFAULT_FEATURES):
+    """{categorical column: sorted string values} seen in ``frame``."""
+    return {col: sorted(set(frame[col].dropna().astype(str))) for col in features.categorical}
+
+
+def encode(frame, vocab, features=DEFAULT_FEATURES):
+    """The model matrix for ``frame`` on a fixed category vocabulary.
+
+    Columns come out in ``features.all`` order. Categorical values outside
+    ``vocab`` become NaN (HistGradientBoosting and LightGBM split on missing
+    natively; the logistic member only reads the numeric block), and every
+    categorical carries the full vocabulary as its categories, so codes line
+    up between training and prediction.
+    """
+    x = frame[features.all].copy()
+    for col in features.categorical:
+        values = x[col].astype(str)
+        allowed = vocab.get(col, [])
+        x[col] = pd.Categorical(values.where(values.isin(allowed)), categories=allowed)
+    return x
+
+
+def categorise(train, test, features=DEFAULT_FEATURES):
+    """Train and test matrices encoded on the training vocabulary only."""
+    vocab = vocabulary(train, features)
+    return encode(train, vocab, features), encode(test, vocab, features)

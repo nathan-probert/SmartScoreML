@@ -31,7 +31,7 @@ def _load(name):
     """Import once, reuse everywhere: re-executing a module that another
     test file already imported REPLACES it in sys.modules, silently
     detaching that file's monkeypatch targets (a test that
-    patches model.RAW_DB on the object IT imported - a re-exec'd twin
+    patches ml_data.RAW_DB on the object IT imported - a re-exec'd twin
     would read the unpatched default and fail CI-only, where
     data/raw_nhl.sqlite does not exist)."""
     if name in sys.modules:
@@ -47,7 +47,7 @@ mls = _load("ml_history_store")
 ml = _load("ml_ledger")
 pdf = _load("publish_daily_features")
 rdp = _load("run_daily_picks")
-model = _load("model")
+model = _load("ml_features")
 
 PLAYER_TABLE = "Player-Snapshots-backtrack-prod"
 TEAM_TABLE = "Team-Stats-backtrack-prod"
