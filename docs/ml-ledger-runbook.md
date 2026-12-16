@@ -112,6 +112,20 @@ and skipped. A season whose goalie log doesn't start at the season's first
 game, or an earlier game with no decision yet, is skipped with a warning
 rather than written with an undercounted line.
 
+`Lineups-Actual` only covers 2021-22 on, so older seasons get their starters
+once from the raw store instead (the NHL game log's own `games_started` flag
+and box score line, already in the season dumps; no NHL calls):
+
+```bash
+uv run python ml/dump_store.py --pull && uv run python ml/dump_store.py --load   # if data/raw_nhl.sqlite is missing
+uv run python ml/backfill_goalie_starts.py --dry      # report only
+uv run python ml/backfill_goalie_starts.py            # write goalie_starts + push
+```
+
+It copies every goalie appearance dated before the ledger's first
+`goalie_starts` date and never touches rows the ledger already holds. Those
+seasons' starter lines already exist in the reconstructed history.
+
 ## What moved where vs the old flow
 
 | Was (Supabase DB) | Now |
