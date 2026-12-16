@@ -56,12 +56,12 @@ Everything lives in the SmartScore Supabase project, in the private
 | The same, mirrored for training | Ledger `player_snapshots_backtrack` (raw game columns incl. `game_ppg` + actual lineup columns), `team_stats_backtrack`, `goalie_starts` and the date markers, copied nightly by `ml/ledger_sync.py` |
 | The morning pre-game inputs the live model scored, kept for training | Ledger player rates + `proj_*` lineup columns, team rates and `goalie_snapshots_backtrack`, copied nightly from `Player-Snapshots-prod` by `ml/ledger_sync.py` (never overwriting the reconstructed history) |
 
-Training uses the regular starter (most games played) as the opposing goalie
-by default, which is what the deployed model was trained on. Pass
-`--goalie actual` to `model.py` or `train_export.py` to use the recorded
-starter instead wherever the ledger has one. `--lineup oracle|projected`
-does the same for skater lines. Neither is on in production until a retrain
-beats the current model.
+Training and backtests always use what really happened: the opposing goalie
+is the actual starter (`goalie_starts`), and `--lineup actual` adds the
+actual lineup units. Only the deployed daily run scores the projected
+lineup and goalie from the morning snapshot, because nothing else is known
+before the game. The lineup features are not in production until a retrain
+with them beats the current model.
 
 ## Cutover
 

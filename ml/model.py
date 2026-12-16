@@ -21,9 +21,10 @@ THE JOIN
   * player -> team rates: (date, team_abbrev) against
     ``Team-Stats-backtrack-{ENV}`` for the club's own tgpg / otga / otshga.
   * player -> opposing goalie: (date, opponent_abbrev) against
-    ``Goalie-Snapshots-backtrack-{ENV}``. A substitution gives that team-date
-    two goalie rows; the one with the most games_played (the regular starter)
-    is kept.
+    ``Goalie-Snapshots-backtrack-{ENV}``, keeping the goalie the box score
+    says actually started (the ledger's goalie_starts). Training and every
+    backtest use the actual starter and the actual lineups; only the
+    deployed daily run scores the projected ones.
 
 LEAKAGE POLICY
 
@@ -83,7 +84,7 @@ USAGE
         [--refresh] [--split walkforward|kfold|seasons] [--test-seasons 20242025,20252026] \
         [--splits 5] [--test-start DATE] [--min-season YEAR] \
         [--train-subset challenge|all] [--model ensemble|hgb|lgbm|extratrees] [--lgbm-config a|b|c]
-        [--lineup none|projected|oracle] [--seed N] [--ranker none|lambdarank] [--model-file PATH]
+        [--lineup none|actual] [--seed N] [--ranker none|lambdarank] [--model-file PATH]
 
 Defaults: walkforward over the last three challenge seasons, train-subset all.
 
@@ -167,20 +168,13 @@ def main():
         "--lineup",
         choices=list(LINEUP_MODES),
         default="none",
-        help="lineup block: none (default), projected method b, or oracle (actual same-game units, upper bound only).",
+        help="lineup block: none (default) or actual (lineup_unit / pp_unit, the actual lineups in training and test).",
     )
     parser.add_argument(
         "--ledger",
         type=Path,
         default=None,
         help="an already-materialized ledger SQLite file (default: pull the ledger from Storage)",
-    )
-    parser.add_argument(
-        "--goalie",
-        choices=["regular", "actual"],
-        default="regular",
-        help="opposing goalie per team-date: regular (default; most games played) or actual "
-        "(the recorded starter from goalie_starts where the ledger has one, regular otherwise).",
     )
     parser.add_argument(
         "--ranker",
@@ -204,8 +198,7 @@ def main():
     if args.source == "supabase":
         ml_data.use_ledger(args.ledger)
     players, teams, goalies = ml_data.load_frames(args.env, refresh=args.refresh)
-    starters = ml_data.load_starters() if args.goalie == "actual" else None
-    frame = training_frame(players, teams, goalies, source=args.source, starters=starters)
+    frame = training_frame(players, teams, goalies, source=args.source, starters=ml_data.load_starters())
 
     cover = {
         "date range": f"{frame['date'].min()} .. {frame['date'].max()}",

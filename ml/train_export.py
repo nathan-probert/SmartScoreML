@@ -70,7 +70,7 @@ the ledger pull; --source sqlite uses data/raw_nhl.sqlite)
 
     uv run python ml/train_export.py \
         [--through-date YYYY-MM-DD] [--seed 0] [--env prod] [--ledger PATH]
-        [--source supabase|sqlite] [--oof] [--upload]
+        [--source supabase|sqlite] [--lineup none|actual] [--oof] [--upload]
         [--s3-bucket ML_S3_BUCKET] [--s3-prefix predict/ml]
 
 --upload uploads via boto3 bucket/prefix from --s3-bucket/--s3-prefix (or the
@@ -151,8 +151,9 @@ def load_frame(args):
         for column in frame.columns:
             if column in numeric and frame[column].dtype == object:
                 frame[column] = pd.to_numeric(frame[column], errors="coerce")
-    starters = ml_data.load_starters() if args.goalie == "actual" else None
-    frame = ml_features.training_frame(players, teams, goalies, source=args.source, starters=starters)
+    # Always the actual starting goalie (and actual lineups with --lineup
+    # actual); projections are only ever scored by the deployed daily run.
+    frame = ml_features.training_frame(players, teams, goalies, source=args.source, starters=ml_data.load_starters())
     frame = frame[frame["scored"].notna()].reset_index(drop=True)
     if args.through_date:
         frame = frame[frame["date"].astype(str) <= args.through_date].reset_index(drop=True)
@@ -168,7 +169,7 @@ def fit_bundle(frame, args):
     artifact stores the bare estimators (and the logreg Pipeline) that
     run_daily_picks reads.
     """
-    features = ml_features.DEFAULT_FEATURES
+    features = ml_features.feature_set(getattr(args, "lineup", "none"))
     timings = {}
     fitted = {}
     for name in ml_models.ENSEMBLE_MEMBERS:
@@ -260,7 +261,8 @@ def fit_bundle(frame, args):
             "dates": int(frame["date"].nunique()),
             "fit_seconds": timings,
             "lgbm_config": args.lgbm_config,
-            "lineup_mode": "none",
+            "lineup_mode": getattr(args, "lineup", "none"),
+            "goalie_mode": "actual",
             "calibration": calibration,
             "trained_at": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"),
         },
@@ -384,7 +386,7 @@ def run_oof(frame, args):
 
     print(f"oof: {args.oof_splits}-fold sim at seed {args.seed} (slow) ...", flush=True)
     start = time.time()
-    _, pooled, _, _ = ml_eval.run_folds(frame, _Args())
+    _, pooled, _, _ = ml_eval.run_folds(frame, _Args(), ml_features.feature_set(getattr(args, "lineup", "none")))
     picks = pd.concat(pooled["ensemble"], ignore_index=True)
     result = ml_eval.score_picks(picks, "ensemble_oof")
     print(
@@ -437,11 +439,11 @@ def main():
         help="an already-materialized ledger SQLite file (default: pull the ledger from Storage)",
     )
     parser.add_argument(
-        "--goalie",
-        choices=["regular", "actual"],
-        default="regular",
-        help="opposing goalie in training rows: regular (default, what the deployed model was "
-        "trained on) or actual (recorded starters from goalie_starts where known)",
+        "--lineup",
+        choices=list(ml_features.LINEUP_MODES),
+        default="none",
+        help="none (default, the deployed model's features) or actual: add lineup_unit / pp_unit, "
+        "trained on the actual lineups; the deployed daily run scores the morning projection",
     )
     parser.add_argument(
         "--through-date", default=None, help="last training date YYYY-MM-DD (default: the store/cache's latest date)"
