@@ -1,6 +1,7 @@
 """The training stack end to end on a small synthetic frame: encoding,
 fit_member, the k-fold sim and the exported bundle the daily run reads."""
 
+import json
 import sys
 from pathlib import Path
 from types import SimpleNamespace
@@ -242,3 +243,87 @@ def test_fill_ppg_continues_the_season_rate_from_per_game_pp_goals():
     assert p2 == [0.0, 2.0]  # season start with no reconstructed rows
     untouched = frame.assign(ppg=0.5)
     pd.testing.assert_frame_equal(ml_features.fill_ppg(untouched), untouched)
+
+
+def test_record_run_writes_the_folder_and_index(tmp_path):
+    import ml_runs  # noqa: PLC0415
+
+    picks = pd.DataFrame({"date": ["2025-01-01"], "tims": [1], "scored": [1]})
+    folder = ml_runs.record_run(
+        "backtest",
+        {"split": "walkforward", "lineup": "actual", "goalie": "actual", "model_file": Path("x.csv")},
+        {"pooled": [{"method": "deployed", "acc": np.float64(31.2), "acc_std": float("nan")}]},
+        picks=picks,
+        headline=("deployed", 31.2),
+        note="first",
+        runs_dir=tmp_path,
+    )
+    assert folder.parent == tmp_path and folder.name.endswith("_backtest")
+    assert (folder / "picks.csv.gz").exists()
+    metrics = json.loads((folder / "metrics.json").read_text())
+    assert metrics["pooled"][0]["acc"] == 31.2 and metrics["pooled"][0]["acc_std"] is None
+    config = json.loads((folder / "config.json").read_text())
+    assert config["lineup"] == "actual" and config["model_file"] == "x.csv"
+    second = ml_runs.record_run("train", {}, {}, runs_dir=tmp_path)
+    index = ml_runs.load_index(tmp_path)
+    assert index["run_id"].tolist() == [folder.name, second.name]
+    assert index.loc[0, "headline_acc"] == 31.2 and index.loc[0, "note"] == "first"
+
+
+def test_mcnemar_counts_disagreeing_slots():
+    keys = {"date": ["d1", "d1", "d2", "d2"], "tims": [1, 2, 1, 2]}
+    a = pd.DataFrame({**keys, "scored": [1, 1, 0, 1]})
+    b = pd.DataFrame({**keys, "scored": [0, 1, 0, 0]})
+    a_only, b_only, p_value = ml_eval.mcnemar(a, b)
+    assert (a_only, b_only) == (2, 0) and p_value == pytest.approx(0.5)
+
+
+def _gate_args(**overrides):
+    base = dict(lineup="none", lgbm_config="a", min_gain=0.0)
+    return SimpleNamespace(**{**base, **overrides})
+
+
+def test_promotion_check_passes_a_data_refresh_without_a_backtest(frame, monkeypatch):
+    monkeypatch.setattr(train_export, "walkforward_picks", lambda *a: pytest.fail("no backtest for a refresh"))
+    deployed = {"artifact": "a.joblib", "lineup": "none", "lgbm_config": "a"}
+    assert train_export.promotion_check(frame, _gate_args(), deployed)["passed"]
+    assert train_export.promotion_check(frame, _gate_args(), None)["passed"]
+
+
+def test_promotion_check_blocks_a_config_change_that_loses(frame, monkeypatch):
+    keys = {"date": ["d1", "d1", "d2"], "tims": [1, 2, 1]}
+    better = pd.DataFrame({**keys, "scored": [1, 1, 0]})
+    worse = pd.DataFrame({**keys, "scored": [1, 0, 0]})
+    deployed = {"artifact": "a.joblib", "lineup": "none", "lgbm_config": "a"}
+    calls = []
+
+    def fake(frame, lineup, lgbm_config):
+        calls.append(lineup)
+        return worse if lineup == "actual" else better
+
+    monkeypatch.setattr(train_export, "walkforward_picks", fake)
+    result = train_export.promotion_check(frame, _gate_args(lineup="actual"), deployed)
+    assert calls == ["actual", "none"]
+    assert not result["passed"] and result["gain_pp"] < 0
+    monkeypatch.setattr(train_export, "walkforward_picks", lambda f, lineup, c: better if lineup == "actual" else worse)
+    assert train_export.promotion_check(frame, _gate_args(lineup="actual"), deployed)["passed"]
+
+
+def test_deploy_refuses_a_candidate_that_did_not_pass(monkeypatch, tmp_path):
+    import deploy_artifact  # noqa: PLC0415
+
+    uploads = []
+    monkeypatch.setattr(deploy_artifact, "upload_artifact", lambda path, args: uploads.append(path))
+    for passed, force, expected in ((False, False, 1), (None, False, 1), (False, True, 0), (True, False, 0)):
+        path = tmp_path / f"artifact_{passed}_{force}.joblib"
+        import joblib  # noqa: PLC0415
+
+        joblib.dump({"metadata": {"promotion": {"passed": passed, "reason": "test"}}}, path)
+        argv = [str(path), *(["--force"] if force else [])]
+        assert deploy_artifact.main(argv) == expected
+    assert len(uploads) == 2
+
+
+def test_train_export_has_no_upload_path():
+    source = Path(train_export.__file__).read_text()
+    assert "upload_artifact" not in source and "--upload" not in source

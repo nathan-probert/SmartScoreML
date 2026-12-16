@@ -19,3 +19,4 @@ data/moneypuck/
 ml/exp_v16_pick*.pkl
 ml/exp_v16_perfold*.csv
 data/dumps/
+data/runs/

@@ -5,7 +5,7 @@ ensemble -> Picks-{ENV}. Replaces the retired MLPicks Lambda/image surface
 Owner rules this script implements (docs/ml-picks-runbook.md):
 
   * training NEVER happens here (or anywhere in CI) - it only loads a
-    versioned joblib artifact that the owner's train_export.py --upload run
+    versioned joblib artifact that the owner's deploy_artifact.py run
     pushed from the local machine;
   * TODAY's prediction rows come from the LIVE snapshot table
     Player-Snapshots-prod - the LIVE-read side is HARD-PINNED to prod (the
@@ -112,7 +112,7 @@ rejects anything else) - and what is hard-pinned instead:
 Artifact source (the artifact-fact convention), in this documented order:
 (1) ``--artifact PATH`` (a local file, e.g. one committed under data/ml/) -
 always wins; (2) S3 - the lexically latest .joblib under the dated prefix
-(with credentials whatever the last ``train_export.py --upload`` pushed);
+(with credentials whatever the last ``deploy_artifact.py`` pushed);
 (3) Supabase Storage - ``ML_STORAGE_BUCKET`` (default bucket ``ml-artifacts``,
 prefix ``predict/ml``, same key convention) - the no-AWS-credentials path
 the ml-picks workflow runs by DEFAULT (same SUPABASE_* secrets inference
@@ -261,7 +261,7 @@ def load_artifact(s3_client, bucket, prefix):
     no redeploy on a refresh, and a rollback is a manual
     `aws s3 cp` of the older key back under the prefix (or trim the newer
     key away) - the newest artifact is always "whatever the last
-    `train_export.py --upload` pushed", by construction. (An explicit input
+    `deploy_artifact.py` pushed", by construction. (An explicit input
     override `{"artifact_key": "..."}` is not supported; the prefix
     scan stays the single source of truth on purpose.)
     """
@@ -411,7 +411,7 @@ def normalise_bundle(bundle, key="artifact"):
             Input X contains NaN). Patch: impute medians + standardise per
             predict call, then run the bare LR. NOT the training-fold medians
             (v2 fixes that); a ranking-quality degradation to be retired by the
-            next train_export --upload.
+            next deploy_artifact.py.
             """
 
             def __init__(self, estimator):
@@ -458,7 +458,7 @@ def staleness_note(bundle):
     if age_days > ARTIFACT_STALE_DAYS:
         print(
             f"WARNING: artifact trains through {through}, which is {age_days} days stale "
-            f"(refresh with a local train_export.py --upload run)",
+            f"(refresh with a local deploy_artifact.py run)",
             flush=True,
         )
     return age_days

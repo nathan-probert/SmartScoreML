@@ -439,24 +439,20 @@ re-fill confirmed; mean_max_prob 0.9481 with top-of-group Cutter Gauthier
 
 ## 2. Artifact refresh (owner-run, local, on demand; NOT scheduled)
 
-`train_export.py --upload` is STILL the owner's only training step:
+Training and deploying are two separate owner steps. Training never
+uploads anything, even when the candidate wins:
 
-    # a. refresh the raw store for the recent seasons (local only)
-    make backtrack-store SEASON=2025   # runs local_store.py --build 2025
-    #    (+ SEASON=2026 when the new season opens)
-    # b. publish the newest rows to the backtrack tables (the history source:
-    #    prior-games context for the ML pick pass - today's rows come from
-    #    the LIVE Player-Snapshots table, and today's shot/TOI block from the
-    #    raw store these dumps/rebuilds feed - see section 1.1)
-    make backtrack-publish ENV=prod SEASON=2025 SEASON=2026
-    # c. local on-demand train + export + upload
-    make train-ml-export ENV=prod THROUGH=<latest> SEED=0
-    #    (equivalently: uv run --with lightgbm==4.7.0 python \
-    #     ml/train_export.py --env prod \
-    #     --source supabase --through-date <latest> --seed 0 --upload)
+    # a. train a candidate on the ledger (pulled from Storage); writes
+    #    data/ml/artifact_<through>_<seed>.joblib, saves the run under
+    #    data/runs/ and prints its promotion check vs the deployed artifact
+    make train-ml-export THROUGH=<latest> SEED=0
+    # b. review it (the printed check, data/runs/index.csv), then put it live
+    make deploy-ml ARTIFACT=data/ml/artifact_<latest>_0.joblib
+    #    (ml/deploy_artifact.py: refuses a candidate that failed or skipped
+    #     its check unless --force; uploads to Storage ml-artifacts/predict/ml)
 
 The **artifact-fact convention**: the newest artifact is always "whatever
-the last `train_export.py --upload` pushed". The key is
+the last `deploy_artifact.py` pushed". The key is
 `<prefix>/artifact_<train_through>_<seed>.joblib` under prefix `predict/ml`
 (`ML_ARTIFACT_PREFIX` for S3, `ML_ARTIFACT_STORAGE_PREFIX` for Storage):
 file names sort by vintage and `run_daily_picks.load_artifact` /
@@ -516,11 +512,8 @@ required secrets are the ones already needed:
 
 Artifact refresh (section 2c) with NO AWS at all:
 
-    make train-ml-export ENV=prod THROUGH=<latest> SEED=0  # S3 unchanged, needs AWS
-    # NO-AWS equivalent (uploads to Supabase Storage bucket ml-artifacts):
-    uv run --with lightgbm==4.7.0 python ml/train_export.py \
-        --env prod --source supabase --through-date <latest> --seed 0 \
-        --upload --storage-bucket ml-artifacts
+    make train-ml-export THROUGH=<latest> SEED=0
+    make deploy-ml ARTIFACT=data/ml/artifact_<latest>_0.joblib  # Storage bucket ml-artifacts
 
 Verify the Storage upload, then trigger `dry: true` smoke (step 4). The
 bucket auto-creates idempotently on first upload; it is PRIVATE — the
@@ -592,7 +585,7 @@ same-game `lineup_unit`.
 if the artifact's `train_through` is **more than ARTIFACT_STALE_DAYS = 7
 days** old, it prints
 `WARNING: artifact trains through <date>, which is <N> days stale (refresh
-with a local train_export.py --upload run)` and the job summary surfaces
+with train_export.py, then deploy_artifact.py)` and the job summary surfaces
 the artifact vintage — the run still FAILS CLOSED if the frame is missing
 today's rows, but it will happily score a stale artifact, so treat that as
 the owner's reminder: the runbook's section 2a-2c is the roll-forward.

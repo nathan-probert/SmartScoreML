@@ -53,12 +53,15 @@ backtrack-stats:
 	@uv run python $(BACKTRACK)/dump_store.py --list
 	@uv run python $(BACKTRACK)/local_store.py --stats
 
-# Local dry training + export + upload (the on-demand artifact refresh): the
-# artifact-fact convention is s3://$(MLS3_BUCKET)/predict/ml/artifact_<through>_<seed>.joblib
-# (names sort by vintage; the daily workflow reads the lexically latest .joblib).
-#   make train-ml-export ENV=prod SEASON=2023 THROUGH=2026-06-14 SEED=0
+# Local training: writes a CANDIDATE artifact to data/ml/ with its promotion
+# check, and never uploads. Deploying is a separate, explicit step after review
+# (the daily workflow reads the lexically latest .joblib under predict/ml/).
+#   make train-ml-export THROUGH=2026-12-15 SEED=0
+#   make deploy-ml ARTIFACT=data/ml/artifact_2026-12-15_0.joblib
 train-ml-export:
-	ENV=$(ENV) uv run --with lightgbm==4.7.0 python $(BACKTRACK)/train_export.py \
-	  --env $(ENV) $(if $(SEASON),--season $(SEASON),) $(if $(THROUGH),--through-date $(THROUGH),) \
-	  --seed $(if $(SEED),$(SEED),0) --upload --s3-bucket $(MLS3_BUCKET)
-.PHONY: train-ml-export backtrack-refresh
+	uv run python $(BACKTRACK)/train_export.py \
+	  $(if $(THROUGH),--through-date $(THROUGH),) --seed $(if $(SEED),$(SEED),0)
+
+deploy-ml:
+	uv run python $(BACKTRACK)/deploy_artifact.py $(ARTIFACT)
+.PHONY: train-ml-export deploy-ml backtrack-refresh
