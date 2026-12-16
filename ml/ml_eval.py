@@ -310,7 +310,22 @@ def report(stats, pooled, aucs, cover, args, out_rows=None):
         y_txt = " ".join(f"{year}={100 * row['sum'] / row['count']:.1f}" for year, row in years.iterrows())
         print(f"  {method:7s} {g_txt} | {y_txt}")
 
-    if out_rows is not None:
+    if out_rows is not None and getattr(args, "model_file", None):
         args.model_file.parent.mkdir(parents=True, exist_ok=True)
         out_rows.to_csv(args.model_file, index=False)
         print(f"\nsaved {len(out_rows):,} out-of-fold rows to {args.model_file}")
+    return summary, per_fold
+
+
+def mcnemar(picks_a, picks_b):
+    """Paired comparison of two pick tables on the same (date, tims) slots:
+    (a_only hits, b_only hits, exact two-sided p) - the MODEL_NOTES test."""
+    from scipy.stats import binomtest  # noqa: PLC0415
+
+    keys = ["date", "tims"]
+    paired = picks_a[[*keys, "scored"]].merge(picks_b[[*keys, "scored"]], on=keys, suffixes=("_a", "_b"))
+    a_only = int(((paired["scored_a"] == 1) & (paired["scored_b"] != 1)).sum())
+    b_only = int(((paired["scored_b"] == 1) & (paired["scored_a"] != 1)).sum())
+    n = a_only + b_only
+    p_value = binomtest(a_only, n, 0.5).pvalue if n else 1.0
+    return a_only, b_only, float(p_value)

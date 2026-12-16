@@ -96,6 +96,7 @@ import ml_data  # noqa: E402
 import ml_eval  # noqa: E402
 import ml_features  # noqa: E402
 import ml_models  # noqa: E402
+import ml_runs  # noqa: E402
 
 CACHE_DIR = ROOT / "data" / "ml"
 
@@ -397,6 +398,82 @@ def run_oof(frame, args):
     return result
 
 
+def deployed_config(args):
+    """The live artifact's training config, read from its metadata (None
+    when no artifact is deployed or it cannot be read)."""
+    import run_daily_picks  # noqa: PLC0415  (the same loader the daily run uses)
+    from ml_config import SUPABASE_ADMIN_CLIENT  # noqa: PLC0415
+
+    try:
+        key, bundle = run_daily_picks.load_artifact_storage(
+            SUPABASE_ADMIN_CLIENT, args.storage_bucket or "ml-artifacts", args.s3_prefix or "predict/ml"
+        )
+    except Exception as exc:  # noqa: BLE001
+        print(f"promotion check: no deployed artifact readable ({type(exc).__name__}: {exc})", flush=True)
+        return None
+    meta = bundle.get("metadata") or {}
+    return {
+        "artifact": key,
+        "lineup": meta.get("lineup_mode") or "none",
+        "lgbm_config": meta.get("lgbm_config") or LGBM_CONFIG,
+    }
+
+
+def walkforward_picks(frame, lineup, lgbm_config):
+    """Pooled deployed-rule picks of one config on the walk-forward folds."""
+
+    class _Args:
+        split = "walkforward"
+        test_seasons = None
+        min_season = None
+        train_subset = "all"
+        model = "ensemble"
+        ranker = "none"
+
+    _Args.lgbm_config = lgbm_config
+    _, pooled, _, _ = ml_eval.run_folds(frame, _Args(), ml_features.feature_set(lineup))
+    return pd.concat(pooled["deployed"], ignore_index=True)
+
+
+def promotion_check(frame, args, deployed=None):
+    """May this artifact replace the deployed one?
+
+    A data refresh (same lineup / LightGBM config as the deployed artifact)
+    always passes. A config change must match or beat the deployed config
+    on the walk-forward backtest, both trained and scored with the site's
+    pick rule on the actual lineups and starting goalies of the same frame,
+    by at least
+    --min-gain points. The result goes into the artifact metadata and the
+    run log either way.
+    """
+    candidate = {"lineup": args.lineup, "lgbm_config": args.lgbm_config}
+    if deployed is None:
+        return {"passed": True, "reason": "no deployed artifact to compare with", "candidate": candidate}
+    base = {key: deployed[key] for key in candidate}
+    if base == candidate:
+        return {"passed": True, "reason": "same config as the deployed artifact (data refresh)", "candidate": candidate}
+
+    print(f"promotion check: walk-forward {candidate} vs deployed {base} (slow) ...", flush=True)
+    picks_new = walkforward_picks(frame, args.lineup, args.lgbm_config)
+    picks_old = walkforward_picks(frame, base["lineup"], base["lgbm_config"])
+    new, old = ml_eval.score_picks(picks_new, "candidate"), ml_eval.score_picks(picks_old, "deployed")
+    a_only, b_only, p_value = ml_eval.mcnemar(picks_new, picks_old)
+    gain = float(new["acc"] - old["acc"])
+    result = {
+        "passed": gain >= args.min_gain,
+        "reason": f"walk-forward deployed-rule accuracy {new['acc']:.2f}% vs {old['acc']:.2f}% "
+        f"({gain:+.2f}pp; needs {args.min_gain:+.2f}pp; McNemar {a_only}-{b_only}, p={p_value:.3f})",
+        "candidate": candidate,
+        "deployed": deployed,
+        "candidate_acc": round(float(new["acc"]), 3),
+        "deployed_acc": round(float(old["acc"]), 3),
+        "gain_pp": round(gain, 3),
+        "mcnemar": {"candidate_only": a_only, "deployed_only": b_only, "p": round(p_value, 4)},
+    }
+    print(f"promotion check: {'PASS' if result['passed'] else 'FAIL'} - {result['reason']}", flush=True)
+    return result
+
+
 def upload_artifact(path, args):
     if args.storage_bucket:
         from ml_config import SUPABASE_ADMIN_CLIENT  # noqa: PLC0415  (service-role client; .env / CI secrets)
@@ -480,6 +557,16 @@ def main():
         default=os.environ.get("ML_STORAGE_BUCKET", ""),
         help="Supabase Storage bucket for --upload (no AWS; the dailies read it back with the same SUPABASE_* secrets)",
     )
+    parser.add_argument(
+        "--min-gain",
+        type=float,
+        default=0.0,
+        help="promotion check: points of walk-forward accuracy a config change must gain (default 0)",
+    )
+    parser.add_argument(
+        "--force-upload", action="store_true", help="upload without the promotion check (rollback / emergencies)"
+    )
+    parser.add_argument("--note", default="", help="a short note for the run index (data/runs/index.csv)")
     parser.add_argument("--s3-bucket", default=os.environ.get("ML_S3_BUCKET", ""))
     parser.add_argument("--s3-prefix", default=os.environ.get("ML_S3_PREFIX", "predict/ml"))
     args = parser.parse_args()
@@ -506,10 +593,37 @@ def main():
         bundle["metadata"]["oof_measured_acc_pct"] = round(float(result["acc"]), 2)
         joblib.dump(bundle, path, compress=("zlib", 3))
 
+    promotion = None
     if args.upload:
-        upload_artifact(path, args)
-    else:
+        promotion = (
+            {"passed": True, "reason": "skipped (--force-upload)"}
+            if args.force_upload
+            else promotion_check(frame, args, deployed_config(args))
+        )
+        bundle["metadata"]["promotion"] = promotion
+        joblib.dump(bundle, path, compress=("zlib", 3))
+
+    # Every training run is saved (data/runs/), uploaded or not.
+    metadata = bundle["metadata"]
+    hit_rate = (metadata.get("calibration") or {}).get("top_pick_hit_rate")
+    folder = ml_runs.record_run(
+        "train",
+        {**vars(args), "features": bundle["all_features"], "artifact": path.name},
+        {
+            "metadata": {k: v for k, v in metadata.items() if k not in ("promotion",)},
+            "promotion": promotion,
+        },
+        headline=("heldout_top_pick_hit_rate", "" if hit_rate is None else 100 * hit_rate),
+        note=args.note,
+    )
+
+    if not args.upload:
         print("upload skipped (no --upload; owner rules: on-demand only)", flush=True)
+    elif not promotion["passed"]:
+        print(f"upload BLOCKED by the promotion check: {promotion['reason']} (--force-upload overrides)", flush=True)
+    else:
+        upload_artifact(path, args)
+        ml_runs.push(folder, args.storage_bucket or None)
 
 
 if __name__ == "__main__":

@@ -100,6 +100,7 @@ from pathlib import Path
 
 import ml_data
 import ml_eval
+import ml_runs
 from ml_config import ENV
 from ml_features import FRAME_SOURCES, LINEUP_MODES, feature_set, training_frame
 from ml_models import LGBM_CONFIGS
@@ -190,7 +191,9 @@ def main():
         help="supabase (default): the ledger, the same rows the nightly publisher reads; "
         "sqlite: the raw NHL store's player_games for clubs and the shot block (research only).",
     )
-    parser.add_argument("--model-file", type=Path, help="save pooled out-of-fold rows with predictions here")
+    parser.add_argument("--model-file", type=Path, help="also save pooled out-of-fold rows with predictions here")
+    parser.add_argument("--note", default="", help="a short note for the run index (data/runs/index.csv)")
+    parser.add_argument("--push-run", action="store_true", help="also upload the run folder to Storage ml/runs/")
     args = parser.parse_args()
 
     features = feature_set(args.lineup)
@@ -213,8 +216,22 @@ def main():
     }
 
     stats, pooled, out_rows, aucs = ml_eval.run_folds(frame, args, features)
-    ml_eval.report(stats, pooled, aucs, cover, args, out_rows if args.model_file else None)
+    summary, per_fold = ml_eval.report(stats, pooled, aucs, cover, args, out_rows)
     print("\npicks hit = the chosen player scored in that game; 3 picks per date (one per tims group).")
+
+    # Every backtest is saved (data/runs/), so results never have to be
+    # copied into MODEL_NOTES by hand to survive.
+    headline = "deployed" if "deployed" in summary.index else args.model
+    folder = ml_runs.record_run(
+        "backtest",
+        {**vars(args), "features": features.all, "coverage": cover},
+        {**ml_runs.summary_metrics(summary, per_fold), "mean_auc": float(sum(aucs) / len(aucs)) if aucs else None},
+        picks=out_rows,
+        headline=(headline, summary.loc[headline, "acc"]),
+        note=args.note,
+    )
+    if args.push_run:
+        ml_runs.push(folder)
 
 
 if __name__ == "__main__":
