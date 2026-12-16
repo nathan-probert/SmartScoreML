@@ -29,7 +29,7 @@ mls = _load("ml_history_store")
 sync_mod = _load("ledger_sync")
 
 DAY = "2026-12-14"
-EMPTY = {"skaters": 0, "goalies": 0, "teams": 0, "opp_goalies": 0, "snapshots": 0, "dates": 0}
+EMPTY = {"skaters": 0, "goalies": 0, "teams": 0, "opp_goalies": 0, "starter_lines": 0, "snapshots": 0, "dates": 0}
 
 
 def _source():
@@ -137,7 +137,16 @@ def ledger(tmp_path, monkeypatch):
 def test_sync_copies_skaters_goalies_teams_and_markers(monkeypatch):
     monkeypatch.setattr(sync_mod, "fetch_source", lambda lo, hi: _source())
     summary = sync_mod.sync(DAY)
-    assert summary == {"skaters": 4, "goalies": 2, "teams": 2, "opp_goalies": 0, "snapshots": 0, "dates": 1}
+    # the starter (30) gets his line: a club debut in this log, so NULLs like the history
+    assert summary == {
+        "skaters": 4,
+        "goalies": 2,
+        "teams": 2,
+        "opp_goalies": 0,
+        "starter_lines": 1,
+        "snapshots": 0,
+        "dates": 1,
+    }
     with mls.connect() as con:
         players = {
             r["player_id"]: dict(r)
@@ -170,6 +179,7 @@ def test_sync_copies_skaters_goalies_teams_and_markers(monkeypatch):
         "goalies": 2,
         "teams": 0,
         "opp_goalies": 0,
+        "starter_lines": 0,
         "snapshots": 0,
         "dates": 1,
     }
@@ -271,16 +281,101 @@ def test_sync_copies_the_morning_pregame_inputs(monkeypatch):
     # TOR's own rates land on its team row; MTL had no skater snapshot rows
     assert (teams["TOR"]["tgpg"], teams["TOR"]["otga"], teams["TOR"]["otshga"]) == (3.1, 2.9, 0.1)
     assert teams["MTL"]["tgpg"] is None
-    # the projected opposing goalie (G2, id 31 from the box score) with the line the model saw
-    assert len(goalies) == 1
-    goalie = goalies[0]
+    # the projected opposing goalie (G2, id 31 from the box score) with the line the model saw,
+    # and the goalie who actually started (G1, id 30) with his own line (a debut here: NULLs)
+    by_id = {g["player_id"]: g for g in goalies}
+    assert set(by_id) == {30, 31}
+    goalie = by_id[31]
     assert (goalie["player_id"], goalie["team_abbrev"], goalie["name"], goalie["games_played"]) == (31, "MTL", "G2", 8)
+    assert by_id[30]["name"] == "G1" and by_id[30]["games_played"] is None
     # idempotent
     sync_mod.sync(DAY)
     with mls.connect() as con:
-        assert con.execute("SELECT COUNT(*) FROM goalie_snapshots_backtrack").fetchone()[0] == 1
+        assert con.execute("SELECT COUNT(*) FROM goalie_snapshots_backtrack").fetchone()[0] == 2
 
 
 def test_goalie_id_falls_back_to_a_stable_negative_id():
     first = sync_mod._goalie_id("Not Dressed", _source(), DAY, "MTL")
     assert first < 0 and first == sync_mod._goalie_id(" not dressed ", _source(), DAY, "MTL")
+
+
+def _game(day, game_id, team, goalies):
+    """goalie_starts rows for one club in one game: (player_id, started,
+    minutes, shots, saves, goals_against, decision)."""
+    return [
+        {
+            "date": day,
+            "game_id": game_id,
+            "player_id": pid,
+            "team_abbrev": team,
+            "name": f"G{pid}",
+            "started": started,
+            "toi_min": minutes,
+            "shots_against": shots,
+            "saves": saves,
+            "goals_against": against,
+            "decision": decision,
+        }
+        for pid, started, minutes, shots, saves, against, decision in goalies
+    ]
+
+
+def test_starter_line_rebuilds_the_season_to_date_line():
+    log = [
+        *_game("2026-10-08", 1, "MTL", [(30, 1, 60.0, 30, 30, 0, "W"), (31, 0, 0.0, 0, 0, 0, None)]),
+        *_game("2026-10-10", 2, "MTL", [(30, 1, 30.0, 15, 12, 3, None), (31, 0, 30.0, 10, 10, 0, "W")]),
+        *_game("2026-10-12", 3, "MTL", [(30, 1, 65.0, 20, 18, 2, "O")]),
+        *_game("2026-10-14", 4, "MTL", [(31, 1, 60.0, 25, 25, 0, "W")]),  # 30 rested
+        *_game("2026-10-16", 5, "MTL", [(30, 1, 60.0, 0, 0, 0, None)]),
+    ]
+    rows, report = sync_mod.starter_line_rows(log, {"2026-10-08", "2026-10-14", "2026-10-16"})
+    lines = {(r["player_id"], r["date"]): r for r in rows}
+    assert report == {"written": 3, "kept": 0, "mismatched": 0, "incomplete": 0}
+    debut = lines[(30, "2026-10-08")]
+    assert debut["games_played"] is None and debut["gaa"] is None and debut["record"] is None
+    # 31 shared game 2 in relief (his W, no shutout credit: 30 played too)
+    backup = lines[(31, "2026-10-14")]
+    assert backup["games_played"] == 1 and backup["record"] == "1-0-0" and backup["shutouts"] == 0
+    assert backup["gaa"] == 0.0 and backup["save_pct"] == 1.0
+    starter = lines[(30, "2026-10-16")]
+    assert starter["games_played"] == 3 and starter["record"] == "1-0-1" and starter["shutouts"] == 1
+    assert starter["gaa"] == pytest.approx(60.0 * 5 / 155.0)
+    assert starter["save_pct"] == pytest.approx(60 / 65)
+    assert (starter["season"], starter["team_abbrev"], starter["team_name"]) == ("20262027", "MTL", "Montréal")
+
+
+def test_starter_line_keeps_stored_rows_and_skips_an_incomplete_log():
+    log = [
+        *_game("2026-10-08", 1, "MTL", [(30, 1, 60.0, 30, 28, 2, None)]),  # no decision stored yet
+        *_game("2026-10-10", 2, "MTL", [(30, 1, 60.0, 30, 28, 2, "L")]),
+        *_game("2026-10-10", 3, "TOR", [(40, 1, 60.0, 30, 30, 0, "W")]),
+    ]
+    existing = {("20262027", 40, "2026-10-10"): 4}
+    rows, report = sync_mod.starter_line_rows(log, {"2026-10-10"}, existing)
+    assert rows == []
+    assert report == {"written": 0, "kept": 1, "mismatched": 1, "incomplete": 1}
+
+
+def test_sync_writes_the_actual_starter_line_from_the_ledger_log(monkeypatch, ledger):
+    earlier = "2026-12-12"
+    mls.upsert_rows(
+        sync_mod.TEAM_TABLE, [{"season": "20262027", "team_abbrev": "MTL", "date": earlier, "game_id": 2026020400}]
+    )
+    mls.upsert_rows(
+        sync_mod.GOALIE_STARTS_TABLE,
+        _game(earlier, 2026020400, "MTL", [(30, 1, 60.0, 31, 29, 2, "W")]),
+    )
+    source = [
+        {**row, "shots_against": 20, "saves": 17, "goals_against": 3, "decision": "L"}
+        if row["player_id"] == 30
+        else row
+        for row in _source()
+    ]
+    monkeypatch.setattr(sync_mod, "fetch_source", lambda lo, hi: source)
+    assert sync_mod.sync(DAY)["starter_lines"] == 1
+    with mls.connect() as con:
+        line = dict(con.execute("SELECT * FROM goalie_snapshots_backtrack WHERE player_id = 30").fetchone())
+        logged = dict(con.execute("SELECT * FROM goalie_starts WHERE player_id = 30 AND date = ?", (DAY,)).fetchone())
+    assert (line["date"], line["games_played"], line["record"], line["gaa"]) == (DAY, 1, "1-0-0", 2.0)
+    assert line["save_pct"] == pytest.approx(29 / 31)
+    assert (logged["saves"], logged["goals_against"], logged["decision"]) == (17, 3, "L")

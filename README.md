@@ -53,7 +53,7 @@ Everything lives in the SmartScore Supabase project, in the private
 | Raw NHL store, one gzipped SQL dump per season (about 150 MB total) | Storage `nhl/dumps/`, pulled by `make backtrack-load` |
 | Daily snapshots incl. projected lineups (forward lines F1-F4, defence pairs D1-D3, `pp_unit`) and the projected opposing goalie (`opp_goalie_*`) | Postgres `Player-Snapshots-prod`, written by SmartScore's pipeline |
 | Per-game box score lines (goals, shots, points, ice time, ...), actual lineups and starting goalies (F1-F4, D1-D3, PP1/PP2 from NHL shift charts; box score starter flag) | Postgres `Lineups-Actual-prod`, written each morning by SmartScore's Backfill step (the source of truth) |
-| The same, mirrored for training | Ledger `player_snapshots_backtrack` (raw game columns incl. `game_ppg` + actual lineup columns), `team_stats_backtrack`, `goalie_starts` and the date markers, copied nightly by `ml/ledger_sync.py` |
+| The same, mirrored for training | Ledger `player_snapshots_backtrack` (raw game columns incl. `game_ppg` + actual lineup columns), `team_stats_backtrack`, `goalie_starts` (with each goalie's box score line and W/L/O decision) and the date markers, copied nightly by `ml/ledger_sync.py`; the actual starter's season-to-date line is rebuilt from `goalie_starts` into `goalie_snapshots_backtrack` |
 | The morning pre-game inputs the live model scored, kept for training | Ledger player rates + `proj_*` lineup columns, team rates and `goalie_snapshots_backtrack`, copied nightly from `Player-Snapshots-prod` by `ml/ledger_sync.py` (never overwriting the reconstructed history) |
 
 Training and backtests always use what really happened: the opposing goalie
