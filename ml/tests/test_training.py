@@ -181,7 +181,7 @@ def test_calibrator_is_fitted_on_held_out_rows_and_keeps_the_order(frame):
     args = SimpleNamespace(seed=0, lgbm_config="a", source="supabase", calibration_days=8)
     calibrator, summary = train_export.fit_calibrator(frame, ml_features.DEFAULT_FEATURES, args)
     assert summary["cutoff"] == "2024-10-16"
-    assert summary["heldout_rows"] == int((frame["date"] > "2024-10-16").sum())
+    assert summary["rows"] == int((frame["date"] > "2024-10-16").sum())
     grid = pd.DataFrame({"prob": np.linspace(0.0, 1.0, 101)})
     calibrated = calibrator.predict_proba(grid)[:, 1]
     assert np.all(np.diff(calibrated) > 0)  # strictly increasing: no ties, no reordering
@@ -194,6 +194,16 @@ def test_calibrator_is_fitted_on_held_out_rows_and_keeps_the_order(frame):
     raw = sim[["hgb", "lgbm", "logreg"]].mean(axis=1)
     # The published probability ranks players exactly like the raw mean.
     assert (sim["prob"].rank(method="first") == raw.rank(method="first")).all()
+
+
+def test_calibrator_defaults_to_in_sample_without_refitting(frame, monkeypatch):
+    args = SimpleNamespace(seed=0, lgbm_config="a", source="supabase")
+    fitted = {name: ml_models.fit_member(name, frame) for name in ml_models.ENSEMBLE_MEMBERS}
+    monkeypatch.setattr(ml_models, "fit_member", lambda *a, **k: pytest.fail("no extra fit in-sample"))
+    calibrator, summary = train_export.fit_calibrator(frame, ml_features.DEFAULT_FEATURES, args, fitted)
+    assert summary["cutoff"] is None and summary["rows"] == len(frame)
+    calibrated = calibrator.predict_proba(pd.DataFrame({"prob": np.linspace(0, 1, 51)}))[:, 1]
+    assert np.all(np.diff(calibrated) > 0)
 
 
 def test_calibrator_is_skipped_without_a_held_out_window(frame):

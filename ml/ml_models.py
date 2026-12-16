@@ -258,8 +258,7 @@ def make_calibrator():
 
     Strictly increasing, so it never reorders players and never creates ties
     (isotonic regression's flat steps did, which made the site's pick depend
-    on row order). It must be fitted on predictions for rows the members did
-    NOT train on; see train_export.fit_calibrator. Input: a one-column frame
+    on row order). See train_export.fit_calibrator for what it is fitted on. Input: a one-column frame
     named ``prob``; ``predict_proba(...)[:, 1]`` is the calibrated value.
     """
     return make_pipeline(

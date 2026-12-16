@@ -191,9 +191,9 @@ def fit_bundle(frame, args):
     # are imputed and scaled exactly as in training.
     logreg = fitted["logreg"].estimator
 
-    # Calibrated probability, fitted on held-out predictions (see
-    # fit_calibrator). Strictly monotonic, so it never reorders picks.
-    calibrator, calibration = fit_calibrator(frame, features, args)
+    # Calibrated probability (see fit_calibrator). Strictly monotonic, so it
+    # never ties or reorders picks.
+    calibrator, calibration = fit_calibrator(frame, features, args, fitted)
 
     vocab = fitted["hgb"].vocab
 
@@ -267,36 +267,47 @@ def fit_bundle(frame, args):
     return bundle
 
 
-CALIBRATION_DAYS = 365
+def fit_calibrator(frame, features, args, fitted=None):
+    """Fit the probability calibrator (Platt scaling, ml_models.make_calibrator).
 
+    Platt is strictly increasing, so the published ``stat`` ranks players
+    exactly like the raw mean probability: no ties, no reordering (the old
+    isotonic fit's flat steps tied top players and left the site's pick to
+    row order).
 
-def fit_calibrator(frame, features, args):
-    """Fit the probability calibrator on predictions the members did not train on.
-
-    Members are fitted on every row dated more than ``--calibration-days``
-    before the frame's last date and predict the rows after it, the way the
-    deployed model meets new games. The calibrator maps that held-out mean
-    probability onto the observed ``scored`` rate. (Fitting it on the
-    training rows themselves, as before, mapped overfit in-sample scores to
-    near-certain probabilities: the runbook's 0.98 top-pick probabilities.)
+    Default (no ``--calibration-days``): fitted on the final members'
+    predictions for their own training rows (``fitted``), so training time
+    is unchanged. Those scores are overfit, so the shown number runs high,
+    but the ranking is unaffected. With ``--calibration-days N`` the members
+    are fitted again on rows older than N days and the calibrator on their
+    predictions for the newer rows, which makes the number an honest
+    probability at roughly double the training time.
 
     Returns (calibrator, summary). The summary compares the raw and
     calibrated probability of the deployed top picks with their real hit
-    rate on the held-out window.
+    rate on the rows the calibrator was fitted on.
     """
-    days = getattr(args, "calibration_days", CALIBRATION_DAYS)
-    dates = pd.to_datetime(frame["date"])
-    cutoff = (dates.max() - pd.Timedelta(days=days)).strftime("%Y-%m-%d")
-    early = frame[frame["date"].astype(str) <= cutoff]
-    late = frame[frame["date"].astype(str) > cutoff].copy()
-    if early.empty or late["scored"].nunique() < 2:
-        print(f"WARNING: calibrator skipped: no usable held-out window after {cutoff}", flush=True)
-        return None, {"skipped": True, "cutoff": cutoff}
-
-    print(f"calibration: members fitted through {cutoff}, scored on {len(late):,} later rows", flush=True)
-    for name in ml_models.ENSEMBLE_MEMBERS:
-        member = ml_models.fit_member(name, early, features, lgbm_config=args.lgbm_config)
-        late[name] = member.predict(late).fillna(0.0)
+    days = getattr(args, "calibration_days", None)
+    if days is None:
+        if fitted is None:
+            raise ValueError("in-sample calibration needs the fitted members")
+        cutoff = None
+        late = frame.copy()
+        for name in ml_models.ENSEMBLE_MEMBERS:
+            late[name] = fitted[name].predict(late).fillna(0.0)
+        print(f"calibration: in-sample on {len(late):,} training rows", flush=True)
+    else:
+        dates = pd.to_datetime(frame["date"])
+        cutoff = (dates.max() - pd.Timedelta(days=days)).strftime("%Y-%m-%d")
+        early = frame[frame["date"].astype(str) <= cutoff]
+        late = frame[frame["date"].astype(str) > cutoff].copy()
+        if early.empty or late["scored"].nunique() < 2:
+            print(f"WARNING: calibrator skipped: no usable held-out window after {cutoff}", flush=True)
+            return None, {"skipped": True, "cutoff": cutoff}
+        print(f"calibration: members fitted through {cutoff}, scored on {len(late):,} later rows", flush=True)
+        for name in ml_models.ENSEMBLE_MEMBERS:
+            member = ml_models.fit_member(name, early, features, lgbm_config=args.lgbm_config)
+            late[name] = member.predict(late).fillna(0.0)
     late["raw"] = ml_models.mean_probability(late)
     y = late["scored"].astype(int)
     calibrator = ml_models.make_calibrator().fit(late[["raw"]].rename(columns={"raw": "prob"}), y)
@@ -306,9 +317,10 @@ def fit_calibrator(frame, features, args):
     picks = ml_eval.deployed_picks(challenge, "cal") if not challenge.empty else pd.DataFrame()
     summary = {
         "method": "platt (logit of mean member probability)",
+        "fit_on": "training rows (in-sample)" if cutoff is None else f"held-out rows after {cutoff}",
         "cutoff": cutoff,
-        "heldout_rows": int(len(late)),
-        "heldout_rate": round(float(y.mean()), 4),
+        "rows": int(len(late)),
+        "observed_rate": round(float(y.mean()), 4),
         "brier_raw": round(float(((late["raw"] - y) ** 2).mean()), 5),
         "brier_calibrated": round(float(((late["cal"] - y) ** 2).mean()), 5),
     }
@@ -440,8 +452,9 @@ def main():
     parser.add_argument(
         "--calibration-days",
         type=int,
-        default=CALIBRATION_DAYS,
-        help="held-out window (days before the last date) the probability calibrator is fitted on",
+        default=None,
+        help="fit the calibrator on held-out predictions for the last N days (honest probabilities, about "
+        "double the training time); default: in-sample, ranking identical either way",
     )
     parser.add_argument("--lgbm-config", choices=list(ml_models.LGBM_CONFIGS), default=LGBM_CONFIG)
     parser.add_argument(
