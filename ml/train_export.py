@@ -3,8 +3,10 @@
 GOAL (owner rules, binding)
 
 Training NEVER runs on AWS or in CI. The owner runs this script locally on
-demand, it produces a versioned artifact, and (with --upload) puts that
-artifact on S3 for the **predict-only daily pass** (the scheduled
+demand and it produces a versioned CANDIDATE artifact under data/ml/. It
+never uploads or deploys anything: going live is a separate, explicit step
+the owner takes after reviewing the candidate (ml/deploy_artifact.py), which
+puts it where the **predict-only daily pass** reads it (the
 .github/workflows/ml-picks.yml job via run_daily_picks.py).
 Nothing in this file is scheduled; nothing daily runs locally either - this
 is an owner-invoked, one-shot command.
@@ -70,12 +72,14 @@ the ledger pull; --source sqlite uses data/raw_nhl.sqlite)
 
     uv run python ml/train_export.py \
         [--through-date YYYY-MM-DD] [--seed 0] [--env prod] [--ledger PATH]
-        [--source supabase|sqlite] [--lineup none|actual] [--oof] [--upload]
-        [--s3-bucket ML_S3_BUCKET] [--s3-prefix predict/ml]
+        [--source supabase|sqlite] [--lineup none|actual]
+        [--oof] [--no-check] [--note TEXT]
 
---upload uploads via boto3 bucket/prefix from --s3-bucket/--s3-prefix (or the
-ML_S3_BUCKET / ML_S3_PREFIX environment variables). DEFAULT IS NO UPLOAD - an
-owner-run by itself never touches AWS.
+Every run is saved under data/runs/ and ends with the candidate's
+promotion check against the deployed artifact (promotion_check). To put a
+candidate live afterwards:
+
+    uv run python ml/deploy_artifact.py data/ml/artifact_<through>_<seed>.joblib
 """
 
 import argparse
@@ -474,30 +478,6 @@ def promotion_check(frame, args, deployed=None):
     return result
 
 
-def upload_artifact(path, args):
-    if args.storage_bucket:
-        from ml_config import SUPABASE_ADMIN_CLIENT  # noqa: PLC0415  (service-role client; .env / CI secrets)
-
-        prefix = (args.s3_prefix or "predict/ml").rstrip("/")
-        key = f"{prefix}/{path.name}"
-        payload = path.read_bytes()
-        SUPABASE_ADMIN_CLIENT.storage.from_(args.storage_bucket).upload(
-            key, payload, {"upsert": "true", "content-type": "application/octet-stream"}
-        )
-        print(f"uploaded: {args.storage_bucket}/{key} (Supabase Storage)", flush=True)
-        return
-
-    import boto3  # noqa: PLC0415  (boto3 only loads when the owner asks for S3)
-
-    bucket = args.s3_bucket or os.environ.get("ML_S3_BUCKET", "")
-    prefix = args.s3_prefix or os.environ.get("ML_S3_PREFIX", "predict/ml")
-    if not bucket:
-        raise SystemExit("--upload needs --s3-bucket (or ML_S3_BUCKET env, or --storage-bucket)")
-    key = f"{prefix.rstrip('/')}/{path.name}"
-    boto3.client("s3").upload_file(str(path), bucket, key)
-    print(f"uploaded: s3://{bucket}/{key}", flush=True)
-
-
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--env", default="prod", help="history table suffix (the ledger holds prod)")
@@ -548,14 +528,9 @@ def main():
         "--out", default=None, help="override the artifact path (default data/ml/artifact_<through>_<seed>.joblib)"
     )
     parser.add_argument(
-        "--upload",
-        action="store_true",
-        help="push the artifact to Supabase Storage (--storage-bucket) or S3 (default: OFF)",
-    )
-    parser.add_argument(
         "--storage-bucket",
         default=os.environ.get("ML_STORAGE_BUCKET", ""),
-        help="Supabase Storage bucket for --upload (no AWS; the dailies read it back with the same SUPABASE_* secrets)",
+        help="Supabase Storage bucket the deployed artifact is read from (for the promotion check)",
     )
     parser.add_argument(
         "--min-gain",
@@ -564,10 +539,9 @@ def main():
         help="promotion check: points of walk-forward accuracy a config change must gain (default 0)",
     )
     parser.add_argument(
-        "--force-upload", action="store_true", help="upload without the promotion check (rollback / emergencies)"
+        "--no-check", action="store_true", help="skip the promotion check (it is slow on a config change)"
     )
     parser.add_argument("--note", default="", help="a short note for the run index (data/runs/index.csv)")
-    parser.add_argument("--s3-bucket", default=os.environ.get("ML_S3_BUCKET", ""))
     parser.add_argument("--s3-prefix", default=os.environ.get("ML_S3_PREFIX", "predict/ml"))
     args = parser.parse_args()
 
@@ -593,37 +567,32 @@ def main():
         bundle["metadata"]["oof_measured_acc_pct"] = round(float(result["acc"]), 2)
         joblib.dump(bundle, path, compress=("zlib", 3))
 
-    promotion = None
-    if args.upload:
-        promotion = (
-            {"passed": True, "reason": "skipped (--force-upload)"}
-            if args.force_upload
-            else promotion_check(frame, args, deployed_config(args))
-        )
-        bundle["metadata"]["promotion"] = promotion
-        joblib.dump(bundle, path, compress=("zlib", 3))
+    # Never uploads: the promotion check only FLAGS the candidate. Going
+    # live is ml/deploy_artifact.py, run by the owner after reviewing it.
+    promotion = (
+        {"passed": None, "reason": "not checked (--no-check)"}
+        if args.no_check
+        else promotion_check(frame, args, deployed_config(args))
+    )
 
-    # Every training run is saved (data/runs/), uploaded or not.
+    # Every training run is saved (data/runs/).
     metadata = bundle["metadata"]
     hit_rate = (metadata.get("calibration") or {}).get("top_pick_hit_rate")
     folder = ml_runs.record_run(
         "train",
         {**vars(args), "features": bundle["all_features"], "artifact": path.name},
-        {
-            "metadata": {k: v for k, v in metadata.items() if k not in ("promotion",)},
-            "promotion": promotion,
-        },
+        {"metadata": metadata, "promotion": promotion},
         headline=("calibration_top_pick_hit_rate", "" if hit_rate is None else 100 * hit_rate),
         note=args.note,
     )
+    bundle["metadata"]["promotion"] = promotion
+    bundle["metadata"]["run_id"] = folder.name
+    joblib.dump(bundle, path, compress=("zlib", 3))
 
-    if not args.upload:
-        print("upload skipped (no --upload; owner rules: on-demand only)", flush=True)
-    elif not promotion["passed"]:
-        print(f"upload BLOCKED by the promotion check: {promotion['reason']} (--force-upload overrides)", flush=True)
-    else:
-        upload_artifact(path, args)
-        ml_runs.push(folder, args.storage_bucket or None)
+    verdict = {True: "CANDIDATE PASSES", False: "CANDIDATE DOES NOT PASS", None: "CANDIDATE NOT CHECKED"}
+    print(f"\n{verdict[promotion['passed']]}: {promotion['reason']}", flush=True)
+    print(f"artifact: {path} (not uploaded)", flush=True)
+    print(f"to put it live after review: uv run python ml/deploy_artifact.py {path}", flush=True)
 
 
 if __name__ == "__main__":

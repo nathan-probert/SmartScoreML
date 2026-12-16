@@ -307,3 +307,23 @@ def test_promotion_check_blocks_a_config_change_that_loses(frame, monkeypatch):
     assert not result["passed"] and result["gain_pp"] < 0
     monkeypatch.setattr(train_export, "walkforward_picks", lambda f, lineup, c: better if lineup == "actual" else worse)
     assert train_export.promotion_check(frame, _gate_args(lineup="actual"), deployed)["passed"]
+
+
+def test_deploy_refuses_a_candidate_that_did_not_pass(monkeypatch, tmp_path):
+    import deploy_artifact  # noqa: PLC0415
+
+    uploads = []
+    monkeypatch.setattr(deploy_artifact, "upload_artifact", lambda path, args: uploads.append(path))
+    for passed, force, expected in ((False, False, 1), (None, False, 1), (False, True, 0), (True, False, 0)):
+        path = tmp_path / f"artifact_{passed}_{force}.joblib"
+        import joblib  # noqa: PLC0415
+
+        joblib.dump({"metadata": {"promotion": {"passed": passed, "reason": "test"}}}, path)
+        argv = [str(path), *(["--force"] if force else [])]
+        assert deploy_artifact.main(argv) == expected
+    assert len(uploads) == 2
+
+
+def test_train_export_has_no_upload_path():
+    source = Path(train_export.__file__).read_text()
+    assert "upload_artifact" not in source and "--upload" not in source
