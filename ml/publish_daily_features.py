@@ -229,11 +229,9 @@ def compute_features(on_date, env, dry=False):
     teams = pd.concat([teams, synthetic_team_rows(clubs, on_date)], ignore_index=True)
 
     today = synthetic_slate_rows(candidates, clubs, on_date)
-    # ppg lives ONLY on the ledger rows (the live snapshot carries gpg /
-    # hgpg / five_gpg / hppg but not ppg) - carry each player's latest
-    # published single-season PP rate onto the synthetic row.
-    latest_ppg = history.sort_values("date").groupby("player_id").tail(1)[["player_id", "ppg"]]
-    today = today.merge(latest_ppg, on="player_id", how="left", validate="one_to_one")
+    # ppg lives ONLY on the ledger (the live snapshot carries gpg / hgpg /
+    # five_gpg / hppg but not ppg): the feature build fills the slate rows'
+    # ppg from the season's per-game PP goals (ml_features.fill_ppg).
 
     # The same feature build training runs (ml_features.training_frame); the
     # slate rows have no box score yet, so pregame_date gives them a
@@ -324,7 +322,7 @@ HISTORY_FETCH_COLUMNS = [
     "lineup_status",
     "pp_unit",
 ]
-RAW_COLUMNS = ["game_goals", "game_shots", "game_points", "game_toi_min"]
+RAW_COLUMNS = ["game_goals", "game_shots", "game_points", "game_toi_min", "game_ppg"]
 TEAM_FETCH_COLUMNS = ["date", "team_abbrev", "team_name", "tgpg", "otga", "otshga", "season", "game_id"]
 GOALIE_FETCH_COLUMNS = [
     "date",

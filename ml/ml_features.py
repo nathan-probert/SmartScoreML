@@ -399,6 +399,50 @@ def ledger_shot_features(rows, pregame_date=None):
     return shot_features_from_games(games)
 
 
+def fill_ppg(frame):
+    """Fill missing ``ppg`` (season-to-date power-play goals per prior game,
+    0 entering a season's first game) from the ledger's per-game
+    ``game_ppg``.
+
+    Rows that already carry ppg (the reconstructed history) are kept and act
+    as anchors: entering a row, PP goals so far = anchor ppg x games before
+    the anchor, plus each later game's game_ppg. Where the chain breaks (a
+    game with no game_ppg) the last known ppg is carried forward instead,
+    which is one game stale - the publisher's old behaviour.
+    """
+    if "ppg" not in frame:
+        return frame
+    if "game_ppg" not in frame or frame["ppg"].notna().all():
+        return frame
+    frame = frame.sort_values(["player_id", "date"]).reset_index(drop=True)
+    season = frame["date"].astype(str).map(ml_ledger.season_of).to_numpy()
+    player = frame["player_id"].to_numpy()
+    ppg = pd.to_numeric(frame["ppg"], errors="coerce").to_numpy(dtype=float).copy()
+    game_ppg = pd.to_numeric(frame["game_ppg"], errors="coerce").to_numpy(dtype=float)
+    pp_before = games_before = last_known = np.nan
+    for i in range(len(frame)):
+        if i == 0 or player[i] != player[i - 1] or season[i] != season[i - 1]:
+            pp_before, games_before, last_known = 0.0, 0.0, np.nan
+        elif not np.isnan(games_before):
+            games_before += 1
+        if not np.isnan(ppg[i]):
+            if not np.isnan(games_before):
+                pp_before = ppg[i] * games_before
+        elif not np.isnan(pp_before):
+            ppg[i] = pp_before / games_before if games_before else 0.0
+        else:
+            ppg[i] = last_known
+        if not np.isnan(ppg[i]):
+            last_known = ppg[i]
+        # advance past this game
+        if np.isnan(game_ppg[i]):
+            pp_before = np.nan
+        elif not np.isnan(pp_before):
+            pp_before += game_ppg[i]
+    frame["ppg"] = ppg
+    return frame
+
+
 def projected_lineup_features(frame):
     """Method-b projected units + prior-only linemate quality.
 
@@ -611,6 +655,9 @@ def add_history_features(frame, teams, source="sqlite", pregame_date=None):
             how="left",
             validate="many_to_one",
         )
+
+    # ppg for ledger rows that only carry the per-game PP goals.
+    frame = fill_ppg(frame)
 
     # V9 stage 2: method-b projected units + prior-only linemate quality.
     frame = add_projected_lineup_features(frame)

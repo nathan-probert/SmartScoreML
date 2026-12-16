@@ -175,7 +175,11 @@ def materialize(season_files, out_path):
                     # A season file pushed before this table existed: the
                     # working db keeps the (empty) table from SCHEMA.
                     continue
-                con.execute(f'INSERT OR REPLACE INTO "{local}" SELECT * FROM season_db."{local}"')
+                # By column name: a file written before a column was added
+                # (ml_history_store.ADDED_COLUMNS) leaves it NULL.
+                theirs = set(ml_history_store.table_columns(con, local, "season_db"))
+                cols = ", ".join(f'"{c}"' for c in ml_history_store.table_columns(con, local) if c in theirs)
+                con.execute(f'INSERT OR REPLACE INTO "{local}" ({cols}) SELECT {cols} FROM season_db."{local}"')
             con.commit()  # ATTACH/DETACH cannot run inside a transaction
             con.execute("DETACH DATABASE season_db")
         con.commit()
