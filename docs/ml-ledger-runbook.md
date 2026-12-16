@@ -112,6 +112,17 @@ and skipped. A season whose goalie log doesn't start at the season's first
 game, or an earlier game with no decision yet, is skipped with a warning
 rather than written with an undercounted line.
 
+A goalie whose projection was right already has a stored line: the one the
+morning snapshot copied from NHL club stats (`club-stats/<team>/now`). That
+line can be a game off. SmartScore refetches club stats on every daytime run
+and re-saves the snapshot, so a run after an earlier game that day has
+finished, or one that reads the stats before the NHL has counted last
+night's game, stores a line one game ahead or behind. Training uses only what
+really happened, so the sync replaces any stored line whose games played or
+record disagrees with the box scores (`corrected` in the log line, with the
+stored-minus-box-score offsets). A line whose log is still missing a decision
+is left as is and counted as `can't be checked yet`.
+
 `Lineups-Actual` only covers 2021-22 on, so older seasons get their starters
 once from the raw store instead (the NHL game log's own `games_started` flag
 and box score line, already in the season dumps; no NHL calls):
