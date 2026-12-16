@@ -129,6 +129,7 @@ def _fresh_db(out_path):
     con = sqlite3.connect(out_path)
     try:
         con.executescript(SCHEMA)
+        ml_history_store.ensure_columns(con)
         con.execute("PRAGMA journal_mode=DELETE")  # no -wal sidecars to ship
         con.commit()
     finally:
@@ -166,6 +167,7 @@ def materialize(season_files, out_path):
     con = sqlite3.connect(out_path)
     try:
         con.executescript(SCHEMA)
+        ml_history_store.ensure_columns(con)
         for season, path in sorted(season_files.items()):
             con.execute("ATTACH DATABASE ? AS season_db", (str(path),))
             present = {row[0] for row in con.execute("SELECT name FROM season_db.sqlite_master WHERE type = 'table'")}

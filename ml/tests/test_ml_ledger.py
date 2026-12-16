@@ -93,6 +93,20 @@ def test_split_materialize_roundtrip(tmp_path):
 
 
 @pytest.mark.usefixtures("store")
+def test_goalie_box_score_columns_survive_split_and_materialize(tmp_path):
+    row = {"date": "2026-11-01", "game_id": 2026020100, "player_id": 30, "team_abbrev": "MTL", "started": 1}
+    mls.upsert_rows(
+        "Goalie-Starts-prod", [{**row, "shots_against": 30, "saves": 28, "goals_against": 2, "decision": "W"}]
+    )
+    parts = ml.split_seasons(os.environ["ML_HISTORY_DB"], tmp_path / "split")
+    merged = ml.materialize(parts, tmp_path / "working.sqlite")
+    con = sqlite3.connect(merged)
+    got = con.execute("SELECT shots_against, saves, goals_against, decision FROM goalie_starts").fetchall()
+    con.close()
+    assert got == [(30, 28, 2, "W")]
+
+
+@pytest.mark.usefixtures("store")
 def test_gzip_deterministic_same_bytes(tmp_path):
     """push()'s change detector: an unchanged season re-compresses to the
     identical byte count."""

@@ -316,8 +316,23 @@ def goalie_snapshot_rows(source_rows, snapshots, covered=frozenset()):
     return rows
 
 
-def _season_start(season):
-    return f"{season[:4]}-07-01"
+def _season_window(season, end):
+    """[lo, hi) dates that can belong to ``season``, capped at ``end``.
+    Rows still need a season_of check: the COVID-era post-seasons ran into
+    the next July (ml_ledger.season_of)."""
+    lo = f"{season[:4]}-07-01"
+    hi = min(end, f"{int(season[:4]) + 1}-08-01")
+    return lo, hi
+
+
+#: NHL game ids are SSSSTTNNNN; type 01 is preseason, which club stats (and
+#: so the reconstructed history) never count.
+PRESEASON = 1
+
+
+def _counts(row):
+    """A regular-season or playoff game, not preseason."""
+    return int(row["game_id"]) // 10_000 % 100 != PRESEASON
 
 
 def _is_appearance(row):
@@ -339,19 +354,20 @@ def starter_line_rows(log, dates, existing=None):
     * shutouts = wins with no goals against where he was his club's only
       goalie to play (a shared shutout is credited to nobody).
 
-    A club debut gets NULLs, like the history. ``existing`` maps
+    Preseason games are ignored, like the history. A club debut gets NULLs. ``existing`` maps
     (season, player_id, date) to the games_played already stored; those are
     not rewritten, only compared. Returns (rows, report): report counts
     ``written``, ``kept`` (already stored), ``mismatched`` (stored
-    games_played differs from the log) and ``incomplete`` (skipped: an
-    earlier game of that season has no decision recorded)."""
+    games_played differs from the log) and ``incomplete`` (skipped: one of
+    his earlier games that season has no decision recorded, so his record
+    and shutouts can't be counted)."""
     existing = existing or {}
+    log = [r for r in log if _counts(r)]
     appearances = [r for r in log if _is_appearance(r)]
     played = {}
     for row in appearances:
         played.setdefault((row["game_id"], row["team_abbrev"]), []).append(row)
     decided = {r["game_id"] for r in log if r.get("decision") in DECISIONS}
-    undecided = sorted({(r["date"], r["game_id"]) for r in appearances if r["game_id"] not in decided})
 
     history = {}
     for row in sorted(appearances, key=lambda r: (r["date"], r["game_id"])):
@@ -376,10 +392,7 @@ def starter_line_rows(log, dates, existing=None):
             if (existing[key] or 0) != (line["games_played"] or 0):
                 report["mismatched"] += 1
             continue
-        if any(
-            ml_ledger.season_of(day) == season and (day, game) < (start["date"], start["game_id"])
-            for day, game in undecided
-        ):
+        if any(r["game_id"] not in decided for r in prior):
             report["incomplete"] += 1
             continue
         rows.append(
@@ -424,13 +437,15 @@ def season_goalie_log(seasons, end):
     SEASON_LOG_SLACK_DAYS)."""
     rows, short = [], []
     for season in sorted(seasons):
-        lo = _season_start(season)
-        frame = ml_history_store.fetch_window(GOALIE_STARTS_TABLE, GOALIE_LOG_COLUMNS, lo, end, ["date", "game_id"])
-        first_game = ml_history_store.fetch_window(TEAM_TABLE, ["date"], lo, end, ["date"])
-        if frame.empty or first_game.empty:
+        lo, hi = _season_window(season, end)
+        frame = ml_history_store.fetch_window(GOALIE_STARTS_TABLE, GOALIE_LOG_COLUMNS, lo, hi, ["date", "game_id"])
+        frame = frame[[ml_ledger.season_of(day) == season for day in frame["date"]]]
+        games = ml_history_store.fetch_window(TEAM_TABLE, ["date"], lo, hi, ["date"])
+        games = games[[ml_ledger.season_of(day) == season for day in games["date"]]]
+        if frame.empty or games.empty:
             short.append(season)
             continue
-        gap = datetime.date.fromisoformat(frame["date"].min()) - datetime.date.fromisoformat(first_game["date"].min())
+        gap = datetime.date.fromisoformat(frame["date"].min()) - datetime.date.fromisoformat(games["date"].min())
         if gap.days > SEASON_LOG_SLACK_DAYS:
             short.append(season)
             continue
@@ -485,7 +500,7 @@ def _write_starter_lines(dates, end):
     print(
         f"starter goalie lines: {report['written']} written, {report['kept']} already stored "
         f"({report['mismatched']} with a different games played), {report['incomplete']} skipped "
-        "(an earlier game has no goalie decision yet)",
+        "(one of the goalie's earlier games has no decision yet)",
         flush=True,
     )
     if report["mismatched"] or report["incomplete"]:
