@@ -123,6 +123,14 @@ record disagrees with the box scores (`corrected` in the log line, with the
 stored-minus-box-score offsets). A line whose log is still missing a decision
 is left as is and counted as `can't be checked yet`.
 
+The first such run (Dec 16, 2026) corrected 111 lines: 9 were the
+snapshot's line one game behind, and 102 were 2 to 27 games short. Those 102
+were written by the overnight run earlier that day, while the ledger's older
+starts for this season had no box score line yet (the full re-copy hadn't
+been uploaded), so only the last week's games were counted. A start with
+no box score line now makes the goalie's later lines `incomplete` instead
+of undercounted.
+
 `Lineups-Actual` only covers 2021-22 on, so older seasons get their starters
 once from the raw store instead (the NHL game log's own `games_started` flag
 and box score line, already in the season dumps; no NHL calls):

@@ -359,16 +359,17 @@ def starter_line_rows(log, dates, existing=None):
 
     Preseason games are ignored, like the history. A club debut gets NULLs. ``existing`` maps
     (season, player_id, date) to the stored line's (games_played, record).
-    A stored line that matches the box scores is kept. One that doesn't is
-    the morning snapshot's club-stats line, which can be a game off (see
-    docs/ml-ledger-runbook.md); the box-score line replaces it, because
+    A stored line that matches the box scores is kept. One that doesn't (the
+    morning snapshot's club-stats line, which can be a game off, or a line
+    written while the log still lacked box scores; see
+    docs/ml-ledger-runbook.md) is replaced by the box-score line, because
     training uses only what really happened. Returns (rows, report): report
     counts ``written`` (new lines), ``kept`` (stored and matching),
     ``corrected`` (stored, a different games played or record, replaced),
     ``mismatched`` (stored and different but left as is, because the log is
     incomplete), ``incomplete`` (skipped: one of his earlier games that
-    season has no decision recorded, so his record and shutouts can't be
-    counted) and ``gp_offsets`` ({stored minus box-score games played:
+    season has no decision or no box score line recorded, so his line can't
+    be counted) and ``gp_offsets`` ({stored minus box-score games played:
     count} over the corrected and mismatched lines)."""
     existing = existing or {}
     log = [r for r in log if _counts(r)]
@@ -382,6 +383,13 @@ def starter_line_rows(log, dates, existing=None):
     for row in sorted(appearances, key=lambda r: (r["date"], r["game_id"])):
         season = ml_ledger.season_of(row["date"])
         history.setdefault((season, int(row["player_id"]), row["team_abbrev"]), []).append(row)
+    # Starts stored before the box score line was kept (goals_against NULL)
+    # are not appearances, so they would silently drop out of the count.
+    unscored = {}
+    for row in log:
+        if row.get("started") and row.get("goals_against") is None:
+            key = (ml_ledger.season_of(row["date"]), int(row["player_id"]), row["team_abbrev"])
+            unscored.setdefault(key, []).append((row["date"], row["game_id"]))
 
     rows = []
     report = {"written": 0, "kept": 0, "corrected": 0, "mismatched": 0, "incomplete": 0, "gp_offsets": {}}
@@ -397,7 +405,10 @@ def starter_line_rows(log, dates, existing=None):
         ]
         line = _season_line(prior, played)
         key = (season, player_id, start["date"])
-        complete = not any(r["game_id"] not in decided for r in prior)
+        before = (start["date"], start["game_id"])
+        complete = not any(r["game_id"] not in decided for r in prior) and not any(
+            game < before for game in unscored.get((season, player_id, start["team_abbrev"]), [])
+        )
         if key in existing:
             stored_gp, stored_record = existing[key]
             if (stored_gp or 0) == (line["games_played"] or 0) and (stored_record == line["record"] or not complete):
