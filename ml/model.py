@@ -29,15 +29,21 @@ LEAKAGE POLICY
 
 Every feature column is a pre-game value by construction (the reconstruction
 cut-offs are strictly before the row's game), and the daily pick sim only
-consumes the pre-game tims group membership. Two split modes:
+consumes the pre-game tims group membership. Three split modes:
 
-  * kfold      - the default. Dates are shuffled and cut into ``--splits``
+  * walkforward - the default and the headline. One fold per test season
+                 (``--test-seasons``, default the last three with challenge
+                 picks); each trains only on rows dated before that season
+                 starts, exactly how a deployed model meets new games.
+  * kfold      - the MODEL_NOTES protocol. Dates are shuffled and cut into ``--splits``
                  blocks; each fold trains on the other blocks and simulates
                  picks on its held-out dates. Blocking by date (not by row)
                  keeps one slate's team / opponent / goalie context on the same
                  side of the split, so a fold's headline reads like real
                  deployment on unseen days. The report gives per-fold accuracy,
-                 the fold spread, and pooled out-of-fold hits.
+                 the fold spread, and pooled out-of-fold hits. Training folds
+                 include LATER dates than the test block, so season-level
+                 drift leaks forward; compare against walkforward.
   * seasons    - the deployment-shaped backtest: train everything before
                  TEST_START, test 2024-25 and 2025-26 only.
 
@@ -57,6 +63,11 @@ by the metric being evaluated and pick the top one; the pick is a hit iff
     min-max normalised with the fold's training extrema.
   * random- one uniformly random member per group (a floor).
 
+The ensemble is scored under two pick rules: ``ensemble`` (mean rank
+percentile, the MODEL_NOTES rule) and ``deployed`` (mean member probability,
+skipping injured players - the rule the site's Top Picks panel applies, via
+the same ml_eval.deployed_picks function run_daily_picks calls).
+
 CODE LAYOUT
 
 This file is the backtest command line only. The stages live in:
@@ -69,11 +80,12 @@ This file is the backtest command line only. The stages live in:
 USAGE
 
     uv run python ml/model.py --env prod \
-        [--refresh] [--split kfold|seasons] [--splits 5] [--test-start DATE] [--min-season YEAR] \
+        [--refresh] [--split walkforward|kfold|seasons] [--test-seasons 20242025,20252026] \
+        [--splits 5] [--test-start DATE] [--min-season YEAR] \
         [--train-subset challenge|all] [--model ensemble|hgb|lgbm|extratrees] [--lgbm-config a|b|c]
         [--lineup none|projected|oracle] [--seed N] [--ranker none|lambdarank] [--model-file PATH]
 
-Defaults: kfold k=5, train-subset all (strongest under CV; see MODEL_NOTES.md).
+Defaults: walkforward over the last three challenge seasons, train-subset all.
 
 ``--model-file PATH`` saves the pooled out-of-fold rows with every method's
 score appended. Requires SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY in the
@@ -100,7 +112,20 @@ def main():
         default=(ENV or "dev"),
         help="environment suffix of the backtrack tables (dev or prod)",
     )
-    parser.add_argument("--split", choices=["kfold", "seasons"], default="kfold", help="evaluation split")
+    parser.add_argument(
+        "--split",
+        choices=ml_eval.SPLITS,
+        default="walkforward",
+        help="walkforward (default: each test season trained only on earlier seasons), kfold (shuffled date "
+        "blocks, the MODEL_NOTES protocol) or seasons (one train/test cut at --test-start)",
+    )
+    parser.add_argument(
+        "--test-seasons",
+        type=lambda value: [part.strip() for part in value.split(",") if part.strip()],
+        default=None,
+        help="walkforward: comma-separated season ids to score, e.g. 20232024,20242025 "
+        f"(default: the last {ml_eval.WALKFORWARD_SEASONS} seasons with challenge picks)",
+    )
     parser.add_argument("--splits", type=int, default=5, help="number of k-fold blocks (kfold mode)")
     parser.add_argument(
         "--test-start",
@@ -111,7 +136,7 @@ def main():
         "--min-season",
         type=int,
         default=None,
-        help="seasons split: drop training seasons starting before this year.",
+        help="walkforward/seasons split: drop training seasons starting before this year.",
     )
     parser.add_argument(
         "--seed",

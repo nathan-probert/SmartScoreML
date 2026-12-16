@@ -95,7 +95,73 @@ def test_run_folds_ensemble_produces_one_pick_per_group_per_date(frame):
     assert set(picks["tims"]) <= {1, 2, 3}
     assert len(aucs) == 3
     assert {"gpg", "hgpg", "live", "random", "ensemble"} <= set(pooled)
-    assert set(out_rows["fold"]) == {1, 2, 3}
+    assert set(out_rows["fold"]) == {"1", "2", "3"}
+    assert "deployed" in pooled
+
+
+def _seasons_frame():
+    """Three short seasons of synthetic rows (seasons 2022-23 .. 2024-25)."""
+    parts = []
+    for number, (season, start) in enumerate(
+        (("20222023", "2022-10-10"), ("20232024", "2023-10-10"), ("20242025", "2024-10-08"))
+    ):
+        part = synthetic_frame(n_dates=10, per_date=40, seed=number)
+        offset = pd.to_datetime(part["date"]) - pd.Timestamp("2024-10-01") + pd.Timestamp(start)
+        parts.append(part.assign(date=offset.dt.strftime("%Y-%m-%d"), season=season))
+    return pd.concat(parts, ignore_index=True)
+
+
+def test_walkforward_trains_only_on_earlier_seasons():
+    frame = _seasons_frame()
+    args = SimpleNamespace(split="walkforward", test_seasons=None, train_subset="all", min_season=None)
+    plan = ml_eval.fold_plan(frame, args)
+    assert [label for label, _, _ in plan] == ["20222023", "20232024", "20242025"][-ml_eval.WALKFORWARD_SEASONS :]
+    for label, train, test_dates in plan:
+        season_start = frame.loc[frame["season"] == label, "date"].min()
+        assert train.empty or train["date"].max() < season_start
+        assert set(frame.loc[frame["date"].isin(test_dates), "season"]) == {label}
+
+    args.test_seasons = ["20242025"]
+    ((label, train, _),) = ml_eval.fold_plan(frame, args)
+    assert set(train["season"]) == {"20222023", "20232024"}
+    args.min_season = 2023
+    ((_, train, _),) = ml_eval.fold_plan(frame, args)
+    assert set(train["season"]) == {"20232024"}
+
+
+def test_walkforward_run_folds_reports_per_season():
+    frame = _seasons_frame()
+    args = SimpleNamespace(
+        split="walkforward",
+        test_seasons=["20232024", "20242025"],
+        train_subset="all",
+        model="ensemble",
+        lgbm_config="a",
+        ranker="none",
+    )
+    stats, pooled, out_rows, _ = ml_eval.run_folds(frame, args)
+    assert set(out_rows["fold"]) == {"20232024", "20242025"}
+    assert {row["fold"] for row in stats} == {"20232024", "20242025"}
+
+
+def test_deployed_picks_is_the_site_rule():
+    sim = pd.DataFrame(
+        {
+            "date": ["2025-01-01"] * 4,
+            "tims": [1, 1, 2, 2],
+            "prob": [0.4, 0.3, np.nan, 0.2],
+            "injury_status": ["INJURIED", None, None, None],
+            "player_id": [1, 2, 3, 4],
+        }
+    )
+    picks = ml_eval.deployed_picks(sim)
+    assert picks["player_id"].tolist() == [2, 4]
+    # Everyone injured: fall back to the group's top row.
+    sim.loc[1, "injury_status"] = "INJURIED"
+    assert ml_eval.deployed_picks(sim)["player_id"].tolist() == [1, 4]
+    # History rows carry no injury column at all.
+    assert ml_eval.deployed_picks(sim.drop(columns="injury_status"))["player_id"].tolist() == [1, 4]
+    pd.testing.assert_frame_equal(run_daily_picks.site_top_picks(sim), ml_eval.deployed_picks(sim))
 
 
 def test_exported_bundle_scores_through_the_daily_run(frame):
