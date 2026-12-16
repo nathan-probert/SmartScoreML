@@ -14,7 +14,8 @@ Members:
                  pairwise-logistic fallback when lightgbm is not installed
 
 The deployed ensemble is the mean of within-(date, tims) rank percentiles of
-ENSEMBLE_MEMBERS (``ensemble_rank``).
+ENSEMBLE_MEMBERS (``ensemble_rank``); the published probability is the mean
+member probability (``mean_probability``) through ``make_calibrator``.
 """
 
 import os
@@ -22,11 +23,12 @@ from dataclasses import dataclass
 
 import numpy as np
 import pandas as pd
+from scipy.special import logit
 from sklearn.ensemble import ExtraTreesClassifier, HistGradientBoostingClassifier
 from sklearn.impute import SimpleImputer
 from sklearn.linear_model import LogisticRegression, SGDClassifier
 from sklearn.pipeline import make_pipeline
-from sklearn.preprocessing import StandardScaler
+from sklearn.preprocessing import FunctionTransformer, StandardScaler
 
 from ml_features import DEFAULT_FEATURES, encode, vocabulary
 
@@ -246,3 +248,22 @@ def mean_probability(sim, members=ENSEMBLE_MEMBERS):
     """Mean of the members' probabilities: the published ``stat`` before
     calibration, and the score the deployed pick rule ranks on."""
     return sim[list(members)].mean(axis=1)
+
+
+PROB_FLOOR = 1e-4
+
+
+def make_calibrator():
+    """Platt scaling on the logit of the mean member probability.
+
+    Strictly increasing, so it never reorders players and never creates ties
+    (isotonic regression's flat steps did, which made the site's pick depend
+    on row order). It must be fitted on predictions for rows the members did
+    NOT train on; see train_export.fit_calibrator. Input: a one-column frame
+    named ``prob``; ``predict_proba(...)[:, 1]`` is the calibrated value.
+    """
+    return make_pipeline(
+        FunctionTransformer(np.clip, kw_args={"a_min": PROB_FLOOR, "a_max": 1 - PROB_FLOOR}),
+        FunctionTransformer(logit),
+        LogisticRegression(),
+    )

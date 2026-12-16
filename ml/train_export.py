@@ -191,20 +191,9 @@ def fit_bundle(frame, args):
     # are imputed and scaled exactly as in training.
     logreg = fitted["logreg"].estimator
 
-    # Calibrated probability: monotonic isotonic fit of the mean member
-    # probability onto the binary `scored` label. Monotonicity guarantees the
-    # published probability cannot reorder picks; the fit only rescales the
-    # probability to the observed rate.
-    calibrator = None
-    try:
-        from sklearn.isotonic import IsotonicRegression  # noqa: PLC0415
-
-        raw_prob = sum(fitted[name].predict(frame).to_numpy(dtype=float) for name in ml_models.ENSEMBLE_MEMBERS) / 3.0
-        calibrator = IsotonicRegression(y_min=0.0, y_max=1.0, out_of_bounds="clip")
-        calibrator.fit(raw_prob, frame["scored"].astype(int).to_numpy())
-    except Exception as exc:  # noqa: BLE001
-        print(f"WARNING: calibrator fit skipped: {exc}", flush=True)
-        calibrator = None
+    # Calibrated probability, fitted on held-out predictions (see
+    # fit_calibrator). Strictly monotonic, so it never reorders picks.
+    calibrator, calibration = fit_calibrator(frame, features, args)
 
     vocab = fitted["hgb"].vocab
 
@@ -271,10 +260,67 @@ def fit_bundle(frame, args):
             "fit_seconds": timings,
             "lgbm_config": args.lgbm_config,
             "lineup_mode": "none",
+            "calibration": calibration,
             "trained_at": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"),
         },
     }
     return bundle
+
+
+CALIBRATION_DAYS = 365
+
+
+def fit_calibrator(frame, features, args):
+    """Fit the probability calibrator on predictions the members did not train on.
+
+    Members are fitted on every row dated more than ``--calibration-days``
+    before the frame's last date and predict the rows after it, the way the
+    deployed model meets new games. The calibrator maps that held-out mean
+    probability onto the observed ``scored`` rate. (Fitting it on the
+    training rows themselves, as before, mapped overfit in-sample scores to
+    near-certain probabilities: the runbook's 0.98 top-pick probabilities.)
+
+    Returns (calibrator, summary). The summary compares the raw and
+    calibrated probability of the deployed top picks with their real hit
+    rate on the held-out window.
+    """
+    days = getattr(args, "calibration_days", CALIBRATION_DAYS)
+    dates = pd.to_datetime(frame["date"])
+    cutoff = (dates.max() - pd.Timedelta(days=days)).strftime("%Y-%m-%d")
+    early = frame[frame["date"].astype(str) <= cutoff]
+    late = frame[frame["date"].astype(str) > cutoff].copy()
+    if early.empty or late["scored"].nunique() < 2:
+        print(f"WARNING: calibrator skipped: no usable held-out window after {cutoff}", flush=True)
+        return None, {"skipped": True, "cutoff": cutoff}
+
+    print(f"calibration: members fitted through {cutoff}, scored on {len(late):,} later rows", flush=True)
+    for name in ml_models.ENSEMBLE_MEMBERS:
+        member = ml_models.fit_member(name, early, features, lgbm_config=args.lgbm_config)
+        late[name] = member.predict(late).fillna(0.0)
+    late["raw"] = ml_models.mean_probability(late)
+    y = late["scored"].astype(int)
+    calibrator = ml_models.make_calibrator().fit(late[["raw"]].rename(columns={"raw": "prob"}), y)
+    late["cal"] = calibrator.predict_proba(late[["raw"]].rename(columns={"raw": "prob"}))[:, 1]
+
+    challenge = late[late["tims"].isin(ml_eval.CHALLENGE_GROUPS)]
+    picks = ml_eval.deployed_picks(challenge, "cal") if not challenge.empty else pd.DataFrame()
+    summary = {
+        "method": "platt (logit of mean member probability)",
+        "cutoff": cutoff,
+        "heldout_rows": int(len(late)),
+        "heldout_rate": round(float(y.mean()), 4),
+        "brier_raw": round(float(((late["raw"] - y) ** 2).mean()), 5),
+        "brier_calibrated": round(float(((late["cal"] - y) ** 2).mean()), 5),
+    }
+    if not picks.empty:
+        summary.update(
+            top_picks=int(len(picks)),
+            top_pick_hit_rate=round(float(picks["scored"].mean()), 4),
+            top_pick_mean_raw=round(float(picks["raw"].mean()), 4),
+            top_pick_mean_calibrated=round(float(picks["cal"].mean()), 4),
+        )
+    print(f"calibration: {summary}", flush=True)
+    return calibrator, summary
 
 
 # The 16 shot/TOI + club columns the frame reads per env path
@@ -391,6 +437,12 @@ def main():
         "--oof", action="store_true", help="run the k-fold sim after fitting (slow; measures this seed)"
     )
     parser.add_argument("--oof-splits", type=int, default=5)
+    parser.add_argument(
+        "--calibration-days",
+        type=int,
+        default=CALIBRATION_DAYS,
+        help="held-out window (days before the last date) the probability calibrator is fitted on",
+    )
     parser.add_argument("--lgbm-config", choices=list(ml_models.LGBM_CONFIGS), default=LGBM_CONFIG)
     parser.add_argument(
         "--out", default=None, help="override the artifact path (default data/ml/artifact_<through>_<seed>.joblib)"
