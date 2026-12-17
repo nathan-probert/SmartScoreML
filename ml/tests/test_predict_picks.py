@@ -1548,15 +1548,19 @@ def test_stat_update_patch_leaves_legacy_stat_untouched(env_vars, prediction_tab
 def test_fill_missing_lineups_uses_last_game_only_where_unprojected():
     frame = pd.DataFrame(
         {
-            "player_id": [1, 2, 3, 4],
-            "lineup_status": ["PROJECTED", "UNKNOWN", "UNKNOWN", "PROJECTED"],
-            "lineup_unit": ["F1", None, None, "F3"],
-            "pp_unit": ["PP1", None, None, None],
+            "player_id": [1, 2, 3, 4, 5],
+            "lineup_status": ["PROJECTED", "UNKNOWN", "UNKNOWN", "PROJECTED", "UNKNOWN"],
+            "lineup_unit": ["F1", None, None, "F3", None],
+            "pp_unit": ["PP1", None, None, None, "PP2"],
         }
     )
-    last = pd.DataFrame({"player_id": [1, 2, 4], "lineup_unit": ["F2", "F1", "F1"], "pp_unit": ["PP2", "PP1", "PP1"]})
+    last = pd.DataFrame(
+        {"player_id": [1, 2, 4, 5], "lineup_unit": ["F2", "F1", "F1", "F2"], "pp_unit": ["PP2", "PP1", "PP1", "PP1"]}
+    )
     out, filled = mod.fill_missing_lineups(frame.copy(), last)
-    assert filled == 1
+    assert filled == 2
+    # no projected line but a projected PP unit: last game's line, today's PP unit
+    assert out.loc[4, "lineup_unit"] == "F2" and out.loc[4, "pp_unit"] == "PP2"
     # projected rows keep their projection (a projected blank PP unit stays blank)
     assert out.loc[0, "lineup_unit"] == "F1" and out.loc[0, "pp_unit"] == "PP1"
     assert out.loc[3, "lineup_unit"] == "F3" and pd.isna(out.loc[3, "pp_unit"])
