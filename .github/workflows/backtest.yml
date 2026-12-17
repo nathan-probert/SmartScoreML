@@ -1,0 +1,95 @@
+# Manual backtest: run model.py on the ledger in Actions, so no prod key is
+# needed on a local machine. Read-only: it pulls the ledger (and optionally
+# the raw store dumps) from Storage and never uploads a model or writes a
+# table. With candidate_args it runs a second backtest and compares the two
+# with ml/compare_runs.py. Results are in the job log and summary, and each
+# run folder is uploaded as a workflow artifact.
+name: Backtest
+
+on:
+  workflow_dispatch:
+    inputs:
+      base_args:
+        description: 'model.py arguments for the base run'
+        required: false
+        default: '--test-seasons all'
+      candidate_args:
+        description: 'model.py arguments for a candidate run to compare against the base (empty: base only)'
+        required: false
+        default: ''
+      compare_method:
+        description: 'Score column compare_runs uses'
+        required: false
+        default: 'deployed'
+      raw_store:
+        description: 'Also load the raw NHL store from the Storage dumps (needed by --source sqlite and raw-store features)'
+        type: boolean
+        required: false
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ml-backtest
+  cancel-in-progress: false
+
+env:
+  ENV: prod
+  SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+  SUPABASE_API_KEY: ${{ secrets.SUPABASE_API_KEY }}
+  SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
+  ML_STORAGE_BUCKET: ${{ secrets.ML_STORAGE_BUCKET || 'ml-artifacts' }}
+  OMP_NUM_THREADS: '4'
+  LGBM_N_JOBS: '4'
+
+jobs:
+  backtest:
+    runs-on: ubuntu-latest
+    timeout-minutes: 340
+    steps:
+      - uses: actions/checkout@v6
+      - uses: ./.github/actions/setup
+      - name: Load the raw store
+        if: inputs.raw_store
+        run: make backtrack-load
+      - name: Base backtest
+        env:
+          BASE_ARGS: ${{ inputs.base_args }}
+        run: |
+          read -ra ARGS <<< "${BASE_ARGS}"
+          uv run --with lightgbm==4.7.0 python ml/model.py "${ARGS[@]}" --note base | tee base.log
+          ls -d data/runs/*_backtest | tail -1 > base_run.txt
+      - name: Candidate backtest
+        if: inputs.candidate_args != ''
+        env:
+          CANDIDATE_ARGS: ${{ inputs.candidate_args }}
+        run: |
+          read -ra ARGS <<< "${CANDIDATE_ARGS}"
+          uv run --with lightgbm==4.7.0 python ml/model.py "${ARGS[@]}" --note candidate | tee candidate.log
+          ls -d data/runs/*_backtest* | sort | tail -1 > candidate_run.txt
+      - name: Compare candidate with base
+        if: inputs.candidate_args != ''
+        env:
+          METHOD: ${{ inputs.compare_method }}
+        run: |
+          uv run python ml/compare_runs.py "$(cat candidate_run.txt)" "$(cat base_run.txt)" --method "${METHOD}" | tee compare.log
+      - name: Job summary
+        if: always()
+        run: |
+          for log in base candidate compare; do
+            if [ -f "${log}.log" ]; then
+              {
+                echo "### ${log}"
+                echo '```'
+                if [ "${log}" = compare ]; then cat compare.log; else sed -n '/pooled out-of-fold picks/,$p' "${log}.log"; fi
+                echo '```'
+              } >> "$GITHUB_STEP_SUMMARY"
+            fi
+          done
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: backtest-runs
+          path: data/runs/
+          if-no-files-found: ignore

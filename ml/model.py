@@ -81,7 +81,7 @@ This file is the backtest command line only. The stages live in:
 USAGE
 
     uv run python ml/model.py --env prod \
-        [--refresh] [--split walkforward|kfold|seasons] [--test-seasons 20242025,20252026] \
+        [--refresh] [--split walkforward|kfold|seasons] [--test-seasons 20242025,20252026|all] \
         [--splits 5] [--test-start DATE] [--min-season YEAR] \
         [--train-subset challenge|all] [--model ensemble|hgb|lgbm|extratrees] [--lgbm-config a|b|c]
         [--lineup none|actual] [--seed N] [--ranker none|lambdarank] [--model-file PATH]
@@ -125,8 +125,8 @@ def main():
         "--test-seasons",
         type=lambda value: [part.strip() for part in value.split(",") if part.strip()],
         default=None,
-        help="walkforward: comma-separated season ids to score, e.g. 20232024,20242025 "
-        f"(default: the last {ml_eval.WALKFORWARD_SEASONS} seasons with challenge picks)",
+        help="walkforward: comma-separated season ids to score, e.g. 20232024,20242025, or 'all' for every "
+        f"season with challenge picks (default: the last {ml_eval.WALKFORWARD_SEASONS})",
     )
     parser.add_argument("--splits", type=int, default=5, help="number of k-fold blocks (kfold mode)")
     parser.add_argument(
@@ -217,6 +217,7 @@ def main():
 
     stats, pooled, out_rows, aucs = ml_eval.run_folds(frame, args, features)
     summary, per_fold = ml_eval.report(stats, pooled, aucs, cover, args, out_rows)
+    rank_metrics, vs_hgpg = ml_eval.report_rank_metrics(out_rows, list(pooled.keys()))
     print("\npicks hit = the chosen player scored in that game; 3 picks per date (one per tims group).")
 
     # Every backtest is saved (data/runs/), so results never have to be
@@ -225,7 +226,12 @@ def main():
     folder = ml_runs.record_run(
         "backtest",
         {**vars(args), "features": features.all, "coverage": cover},
-        {**ml_runs.summary_metrics(summary, per_fold), "mean_auc": float(sum(aucs) / len(aucs)) if aucs else None},
+        {
+            **ml_runs.summary_metrics(summary, per_fold),
+            "mean_auc": float(sum(aucs) / len(aucs)) if aucs else None,
+            "rank_metrics": rank_metrics,
+            "vs_hgpg": vs_hgpg,
+        },
         picks=out_rows,
         headline=(headline, summary.loc[headline, "acc"]),
         note=args.note,

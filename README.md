@@ -63,6 +63,34 @@ lineup and goalie from the morning snapshot, because nothing else is known
 before the game. The lineup features are not in production until a retrain
 with them beats the current model.
 
+## Judging a new feature
+
+What counts is the #1 pick per Tims group, so **pick accuracy decides**. It
+is noisy: on the ~1,500 picks of the default three-season walk-forward its
+standard error is about 1.2 points, more than any single feature has moved
+it. So every comparison now comes with a paired date bootstrap: a 95%
+interval for the difference and P(better), the share of resamples in which
+the candidate's #1 picks beat the base's. Supporting metrics over every
+challenge row (mean within-group AUC, top-3 hit rate, log loss for
+probability columns) are printed too; they help explain a result but never
+adopt a feature on their own, since a better ranking lower in the group need
+not change the #1 pick. Everything is saved in the run's `metrics.json`.
+
+To test a feature, run the backtest without and with it over every Tims
+season, then compare the two run folders:
+
+    uv run python ml/model.py --test-seasons all --note base
+    uv run python ml/model.py --test-seasons all --note candidate   # with the feature
+    uv run python ml/compare_runs.py data/runs/<candidate> data/runs/<base>
+
+Adopt a feature only when pick accuracy goes up with P(better) of at least
+0.90 (`compare_runs` prints the verdict).
+
+No prod key on a local machine is needed: the manual **Backtest** workflow
+(`.github/workflows/backtest.yml`) runs the base and an optional candidate
+backtest in Actions, compares them, and puts the result in the job summary.
+It only reads Storage.
+
 ## Cutover
 
 SmartScore keeps running its own copy of this workflow until the switch, and
