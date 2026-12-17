@@ -63,6 +63,26 @@ lineup and goalie from the morning snapshot, because nothing else is known
 before the game. The lineup features are not in production until a retrain
 with them beats the current model.
 
+## Judging a new feature
+
+Pick accuracy alone is too noisy to judge a feature: on the ~1,500 picks of
+the default three-season walk-forward its standard error is about 1.2
+points, more than any single feature has moved it. Every backtest therefore
+also prints low-noise metrics over every challenge row (mean within-group
+AUC, top-3 hit rate, log loss for probability columns) and a paired date
+bootstrap of each method against hgpg; they are saved in the run's
+`metrics.json`.
+
+To test a feature, run the backtest without and with it over every Tims
+season, then compare the two run folders:
+
+    uv run python ml/model.py --test-seasons all --note base
+    uv run python ml/model.py --test-seasons all --note candidate   # with the feature
+    uv run python ml/compare_runs.py data/runs/<candidate> data/runs/<base>
+
+Adopt a feature only when the `group_auc` interval clears zero and
+`pick_acc` does not go down.
+
 ## Cutover
 
 SmartScore keeps running its own copy of this workflow until the switch, and

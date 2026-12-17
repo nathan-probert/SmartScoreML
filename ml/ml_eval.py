@@ -163,6 +163,8 @@ def fold_plan(frame, args):
     if args.split == "walkforward":
         seasons = sorted(season[challenge].unique())
         wanted = getattr(args, "test_seasons", None) or seasons[-WALKFORWARD_SEASONS:]
+        if list(wanted) == ["all"]:
+            wanted = seasons
         for label in wanted:
             in_season = season == str(label)
             test_dates = frame.loc[challenge & in_season, "date"].unique()
@@ -329,3 +331,140 @@ def mcnemar(picks_a, picks_b):
     n = a_only + b_only
     p_value = binomtest(a_only, n, 0.5).pvalue if n else 1.0
     return a_only, b_only, float(p_value)
+
+
+# ---------------------------------------------------------------------------
+# Low-noise metrics. Pick accuracy looks at one player per group per day, so
+# on ~1,500 picks its standard error is ~1.2 points and a paired difference
+# between two models is still ~1 point - larger than any single feature has
+# ever moved it. These metrics score every challenge row instead:
+#
+#   group_auc - mean over (date, tims) groups of the within-group AUC: the
+#               chance a scorer in the group is ranked above a non-scorer.
+#               Rank-only, so it applies to baselines (hgpg) and models alike.
+#   top3      - hit rate of each group's top three by score (3x the picks).
+#   logloss   - mean log loss over challenge rows, probability columns only.
+#
+# paired_bootstrap resamples whole dates (one slate's groups stay together)
+# and reports the A-minus-B difference with a 95% interval for each metric.
+# ---------------------------------------------------------------------------
+
+PROBABILITY_METHODS = ("hgb", "logreg", "lgbm", "deployed", "extratrees")
+BOOTSTRAP_SAMPLES = 2000
+
+
+def _group_row(scores, scored):
+    """One (date, tims) group's contribution: auc (NaN without both a scorer
+    and a non-scorer), pick hit (first max, the daily_picks rule) and top-3 hits."""
+    scores = np.where(np.isnan(scores), -np.inf, scores)
+    n_pos = int(scored.sum())
+    n_neg = len(scored) - n_pos
+    if n_pos and n_neg:
+        ranks = pd.Series(scores).rank(method="average").to_numpy()
+        auc = (ranks[scored == 1].sum() - n_pos * (n_pos + 1) / 2) / (n_pos * n_neg)
+    else:
+        auc = np.nan
+    order = np.argsort(-scores, kind="stable")
+    top = order[:3]
+    return auc, int(scored[order[0]]), int(scored[top].sum()), len(top)
+
+
+def date_table(rows, col):
+    """Per-date sums of every low-noise metric for one score column.
+
+    Columns: auc_sum / auc_n (groups with an AUC), picks / hits, top3 /
+    top3_hits, ll_sum / ll_n (log loss, only when ``col`` is a probability).
+    Summing per date lets paired_bootstrap resample dates cheaply."""
+    rows = rows[rows["tims"].isin(CHALLENGE_GROUPS) & rows["scored"].notna()]
+    is_prob = col in PROBABILITY_METHODS
+    out = []
+    for date, day in rows.groupby("date", sort=True):
+        rec = {"date": date, "auc_sum": 0.0, "auc_n": 0, "picks": 0, "hits": 0, "top3": 0, "top3_hits": 0}
+        for _, group in day.groupby("tims"):
+            scores = group[col].astype(float).to_numpy()
+            scored = group["scored"].astype(int).to_numpy()
+            if np.isnan(scores).all():
+                continue
+            auc, hit, top_hits, top_n = _group_row(scores, scored)
+            if not np.isnan(auc):
+                rec["auc_sum"] += auc
+                rec["auc_n"] += 1
+            rec["picks"] += 1
+            rec["hits"] += hit
+            rec["top3"] += top_n
+            rec["top3_hits"] += top_hits
+        if is_prob:
+            prob = day[col].astype(float).clip(1e-6, 1 - 1e-6)
+            y = day["scored"].astype(int)
+            ok = prob.notna()
+            rec["ll_sum"] = float(-(y[ok] * np.log(prob[ok]) + (1 - y[ok]) * np.log(1 - prob[ok])).sum())
+            rec["ll_n"] = int(ok.sum())
+        out.append(rec)
+    return pd.DataFrame(out).set_index("date")
+
+
+def _metrics_from(table):
+    totals = table.sum()
+    metrics = {
+        "group_auc": totals["auc_sum"] / totals["auc_n"] if totals["auc_n"] else np.nan,
+        "pick_acc": 100 * totals["hits"] / totals["picks"] if totals["picks"] else np.nan,
+        "top3_acc": 100 * totals["top3_hits"] / totals["top3"] if totals["top3"] else np.nan,
+    }
+    if "ll_sum" in table and totals.get("ll_n", 0):
+        metrics["logloss"] = totals["ll_sum"] / totals["ll_n"]
+    return metrics
+
+
+def rank_metrics(rows, methods):
+    """{method: {group_auc, pick_acc, top3_acc[, logloss]}} on the same rows."""
+    return {method: _metrics_from(date_table(rows, method)) for method in methods if method in rows}
+
+
+def paired_bootstrap(table_a, table_b, samples=BOOTSTRAP_SAMPLES, seed=0):
+    """A minus B for each shared metric, resampling dates both tables share.
+
+    Returns {metric: {"diff", "lo", "hi"}} (95% percentile interval). A gain
+    is credible when the interval clears zero."""
+    dates = table_a.index.intersection(table_b.index)
+    if not len(dates):
+        raise ValueError("paired_bootstrap: the two tables share no dates")
+    a = table_a.loc[dates]
+    b = table_b.loc[dates]
+    ma, mb = _metrics_from(a), _metrics_from(b)
+    base = {k: float(ma[k] - mb[k]) for k in ma if k in mb}
+    rng = np.random.default_rng(seed)
+    a_vals = a.to_numpy(dtype=float)
+    b_vals = b.reindex(columns=a.columns).to_numpy(dtype=float)
+    cols = list(a.columns)
+    draws = {k: [] for k in base}
+    for _ in range(samples):
+        idx = rng.integers(0, len(dates), len(dates))
+        sa = pd.Series(a_vals[idx].sum(axis=0), index=cols)
+        sb = pd.Series(b_vals[idx].sum(axis=0), index=cols)
+        ma, mb = _metrics_from(sa.to_frame().T), _metrics_from(sb.to_frame().T)
+        for k, values in draws.items():
+            values.append(ma[k] - mb[k])
+    return {
+        k: {"diff": base[k], "lo": float(np.percentile(v, 2.5)), "hi": float(np.percentile(v, 97.5))}
+        for k, v in draws.items()
+    }
+
+
+def report_rank_metrics(out_rows, methods, baseline="hgpg", samples=BOOTSTRAP_SAMPLES):
+    """Print the low-noise table and every method vs ``baseline``; returns
+    (metrics, comparisons) for the run log."""
+    metrics = rank_metrics(out_rows, methods)
+    print("\nlow-noise metrics on every challenge row (group_auc = mean within-group AUC):")
+    print(pd.DataFrame(metrics).T.round(4).to_string())
+    comparisons = {}
+    if baseline in out_rows:
+        base_table = date_table(out_rows, baseline)
+        print(f"\npaired date bootstrap vs {baseline} (diff [95% interval], {samples} samples):")
+        for method in methods:
+            if method == baseline or method not in out_rows:
+                continue
+            result = paired_bootstrap(date_table(out_rows, method), base_table, samples=samples)
+            comparisons[method] = result
+            txt = "  ".join(f"{k} {v['diff']:+.4f} [{v['lo']:+.4f}, {v['hi']:+.4f}]" for k, v in result.items())
+            print(f"  {method:9s} {txt}")
+    return metrics, comparisons
