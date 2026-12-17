@@ -786,6 +786,8 @@ def last_actual_lineups(on_date):
 def fill_missing_lineups(frame, last):
     """Rows without a projected line (lineup_status not PROJECTED and no
     lineup_unit) take the line and PP unit of the player's last actual game.
+    A PP unit already projected for today (RotoWire posts PP units in the
+    morning, hours before NHL.com's lines) is kept.
 
     Training always saw the actual line, and a blank pp_unit there means
     "not on the power play", so a blank projection would mark a PP1 player
@@ -802,7 +804,10 @@ def fill_missing_lineups(frame, last):
         if col not in frame.columns:
             frame[col] = None
         frame[col] = frame[col].astype(object)
-        frame.loc[fill, col] = ids[fill].map(lookup[col]).to_numpy()
+        # A PP unit RotoWire projected for today beats last game's: only a
+        # blank one is filled.
+        target = fill & frame[col].isna() if col == "pp_unit" else fill
+        frame.loc[target, col] = ids[target].map(lookup[col]).to_numpy()
     return frame, int(fill.sum())
 
 
