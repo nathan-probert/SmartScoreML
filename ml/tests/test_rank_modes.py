@@ -71,3 +71,35 @@ def test_fabricated_mode_builds_tims_like_tiers_on_days_without_groups(capsys):
 def test_unknown_rank_mode_raises():
     with pytest.raises(ValueError, match="unknown rank mode"):
         ml_features.add_rank_features(frame(), "bogus")
+
+
+def test_day_ranks_against_a_pool_match_ranking_the_pool_alone():
+    f = frame()
+    pool = pd.Series([True] * 8 + [False] * 2 + [True] * 10)
+    ranked = ml_features.add_rank_features(f.copy(), "day", pool=pool)
+    alone = ml_features.add_rank_features(f[pool].copy(), "day")
+    pd.testing.assert_series_equal(ranked.loc[pool, "rank_hgpg"], alone["rank_hgpg"])
+    # out-of-pool rows are placed where they would fall among the pool:
+    # 0.2 and 0.1 sit below all 8 pool values -> 1 / 9.
+    assert ranked.loc[8, "rank_hgpg"] == pytest.approx(1 / 9)
+    assert ranked.loc[9, "rank_hgpg"] == pytest.approx(1 / 9)
+    # an out-of-pool value tied with a pool value takes the average tied rank
+    f2 = day("2022-01-02", [0.5, 0.5, 0.1])
+    r2 = ml_features.add_rank_features(f2, "day", pool=pd.Series([True, False, True]))
+    assert r2.loc[1, "rank_hgpg"] == pytest.approx(2.5 / 3)
+
+
+def test_live_rank_pool_drops_injured_and_off_lineup_skaters():
+    slate = pd.DataFrame(
+        {
+            "date": "2026-12-17",
+            "club": ["TOR", "TOR", "TOR", "TOR", "MTL", "MTL"],
+            "injury_status": ["HEALTHY", "INJURED", "HEALTHY", "HEALTHY", "HEALTHY", "INJURED"],
+            "lineup_status": ["PROJECTED", "PROJECTED", "UNKNOWN", None, "UNKNOWN", "UNKNOWN"],
+        }
+    )
+    pool = ml_features.live_rank_pool(slate)
+    # TOR has projected lines: only its healthy projected skater; MTL has
+    # none, so every healthy MTL skater stays.
+    assert pool.tolist() == [True, False, False, False, True, False]
+    assert ml_features.live_rank_pool(slate.drop(columns=["injury_status", "lineup_status"])).all()

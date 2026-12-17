@@ -158,7 +158,14 @@ def load_frame(args):
                 frame[column] = pd.to_numeric(frame[column], errors="coerce")
     # Always the actual starting goalie (and actual lineups with --lineup
     # actual); projections are only ever scored by the deployed daily run.
-    frame = ml_features.training_frame(players, teams, goalies, source=args.source, starters=ml_data.load_starters())
+    frame = ml_features.training_frame(
+        players,
+        teams,
+        goalies,
+        source=args.source,
+        starters=ml_data.load_starters(),
+        rank_mode=getattr(args, "rank_mode", "group"),
+    )
     frame = frame[frame["scored"].notna()].reset_index(drop=True)
     if args.through_date:
         frame = frame[frame["date"].astype(str) <= args.through_date].reset_index(drop=True)
@@ -267,6 +274,7 @@ def fit_bundle(frame, args):
             "fit_seconds": timings,
             "lgbm_config": args.lgbm_config,
             "lineup_mode": getattr(args, "lineup", "none"),
+            "rank_mode": getattr(args, "rank_mode", "group"),
             "goalie_mode": "actual",
             "calibration": calibration,
             "trained_at": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"),
@@ -420,11 +428,16 @@ def deployed_config(args):
         "artifact": key,
         "lineup": meta.get("lineup_mode") or "none",
         "lgbm_config": meta.get("lgbm_config") or LGBM_CONFIG,
+        # artifacts from before rank modes ranked within the real tims group
+        "rank_mode": meta.get("rank_mode") or "group",
     }
 
 
-def walkforward_picks(frame, lineup, lgbm_config):
-    """Pooled deployed-rule picks of one config on the walk-forward folds."""
+def walkforward_picks(frame, lineup, lgbm_config, rank_mode="group"):
+    """Pooled deployed-rule picks of one config on the walk-forward folds.
+
+    The rank_* columns are rebuilt for ``rank_mode`` on a copy of the frame,
+    so one loaded frame can score configs with different rank modes."""
 
     class _Args:
         split = "walkforward"
@@ -435,6 +448,7 @@ def walkforward_picks(frame, lineup, lgbm_config):
         ranker = "none"
 
     _Args.lgbm_config = lgbm_config
+    frame = ml_features.add_rank_features(frame.copy(), rank_mode)
     _, pooled, _, _ = ml_eval.run_folds(frame, _Args(), ml_features.feature_set(lineup))
     return pd.concat(pooled["deployed"], ignore_index=True)
 
@@ -450,16 +464,16 @@ def promotion_check(frame, args, deployed=None):
     --min-gain points. The result goes into the artifact metadata and the
     run log either way.
     """
-    candidate = {"lineup": args.lineup, "lgbm_config": args.lgbm_config}
+    candidate = {"lineup": args.lineup, "lgbm_config": args.lgbm_config, "rank_mode": args.rank_mode}
     if deployed is None:
         return {"passed": True, "reason": "no deployed artifact to compare with", "candidate": candidate}
-    base = {key: deployed[key] for key in candidate}
+    base = {key: deployed.get(key, "group" if key == "rank_mode" else None) for key in candidate}
     if base == candidate:
         return {"passed": True, "reason": "same config as the deployed artifact (data refresh)", "candidate": candidate}
 
     print(f"promotion check: walk-forward {candidate} vs deployed {base} (slow) ...", flush=True)
-    picks_new = walkforward_picks(frame, args.lineup, args.lgbm_config)
-    picks_old = walkforward_picks(frame, base["lineup"], base["lgbm_config"])
+    picks_new = walkforward_picks(frame, args.lineup, args.lgbm_config, args.rank_mode)
+    picks_old = walkforward_picks(frame, base["lineup"], base["lgbm_config"], base["rank_mode"])
     new, old = ml_eval.score_picks(picks_new, "candidate"), ml_eval.score_picks(picks_old, "deployed")
     a_only, b_only, p_value = ml_eval.mcnemar(picks_new, picks_old)
     gain = float(new["acc"] - old["acc"])
@@ -501,6 +515,14 @@ def main():
         default="none",
         help="none (default, the deployed model's features) or actual: add lineup_unit / pp_unit, "
         "trained on the actual lineups; the deployed daily run scores the morning projection",
+    )
+    parser.add_argument(
+        "--rank-mode",
+        choices=list(ml_features.RANK_MODES),
+        default="day",
+        help="rank_* features: day (default, adopted 2026-12-17: percentile among everyone playing that "
+        "date), group (within the real tims group only) or fabricated; stored in the artifact metadata "
+        "so the daily run ranks the same way",
     )
     parser.add_argument(
         "--through-date", default=None, help="last training date YYYY-MM-DD (default: the store/cache's latest date)"

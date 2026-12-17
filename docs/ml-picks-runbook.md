@@ -451,6 +451,13 @@ uploads anything, even when the candidate wins:
     #    (ml/deploy_artifact.py: refuses a candidate that failed or skipped
     #     its check unless --force; uploads to Storage ml-artifacts/predict/ml)
 
+Without a prod key locally, run both steps in Actions: **Train model**
+(`train.yml`; the candidate and its run folder come back as the
+`trained-model` workflow artifact, nothing is uploaded) and then
+**Deploy model** (`deploy-model.yml`, input `train_run_id`). The artifact
+records `rank_mode` (default `day` since Dec 2026), and the daily run ranks
+the slate the same way.
+
 The **artifact-fact convention**: the newest artifact is always "whatever
 the last `deploy_artifact.py` pushed". The key is
 `<prefix>/artifact_<train_through>_<seed>.joblib` under prefix `predict/ml`

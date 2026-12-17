@@ -91,6 +91,14 @@ No prod key on a local machine is needed: the manual **Backtest** workflow
 backtest in Actions, compares them, and puts the result in the job summary.
 It only reads Storage.
 
+Training and deploying work the same way. The manual **Train model**
+workflow (`train.yml`, default `--lineup actual --rank-mode day`) trains a
+candidate, runs its promotion check against the deployed artifact and
+uploads the `.joblib` as a workflow artifact. It never puts a model live.
+After review, the owner dispatches **Deploy model** (`deploy-model.yml`)
+with that run's id; it runs `ml/deploy_artifact.py`, which refuses a
+candidate that failed its check unless `force` is set.
+
 ## On/off switch
 
 This repo has run the picks since the Dec 2026 cutover, and SmartScore's old

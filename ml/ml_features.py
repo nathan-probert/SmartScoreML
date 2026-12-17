@@ -743,7 +743,7 @@ def fabricated_groups(frame):
     return tims.where(on_real, fabricated)
 
 
-def add_rank_features(frame, mode="group"):
+def add_rank_features(frame, mode="group", pool=None):
     """The same-day half of add_derived: rank_* percentiles of the four
     rates. Only that day's pre-game stats enter the ranking, and a
     date-blocked fold holds the whole slate out together, so no train row
@@ -756,13 +756,22 @@ def add_rank_features(frame, mode="group"):
     fabricated - within the real group, or within a Tims-like group
                  (fabricated_groups) on days with none; a live slate always
                  has real groups, so live this is the same as group
+
+    ``pool`` (day mode only) is a boolean mask of the rows that make up each
+    day's ranking population. Training leaves it None: every row played.
+    The daily run passes live_rank_pool, because the morning snapshot also
+    lists injured and scratched skaters; rows outside the pool are placed
+    where they would fall among the pool, so they still get a rank.
     """
     if mode not in RANK_MODES:
         raise ValueError(f"unknown rank mode: {mode}")
     n_rows = len(frame)
     if mode == "day":
         for col in RANK_RATES:
-            frame[f"rank_{col}"] = frame.groupby("date")[col].rank(pct=True)
+            if pool is None:
+                frame[f"rank_{col}"] = frame.groupby("date")[col].rank(pct=True)
+            else:
+                frame[f"rank_{col}"] = _rank_against_pool(frame, col, pool)
     else:
         group = frame["tims"] if mode == "group" else fabricated_groups(frame)
         keys = [frame["date"], group]
@@ -773,6 +782,42 @@ def add_rank_features(frame, mode="group"):
     if len(frame) != n_rows:
         raise RuntimeError(f"add_rank_features changed row count: {n_rows} -> {len(frame)}")
     return frame
+
+
+def _rank_against_pool(frame, col, pool):
+    """Day percentile of ``col`` against the date's ``pool`` rows.
+
+    Pool rows get exactly groupby("date").rank(pct=True) over the pool.
+    Every other row gets the percentile it would have if it joined the pool
+    (average rank among ties, out of pool size + 1). NaN stays NaN."""
+    pool = pd.Series(pool, index=frame.index).fillna(False).astype(bool)
+    values = pd.to_numeric(frame[col], errors="coerce")
+    out = pd.Series(np.nan, index=frame.index, dtype=float)
+    out[pool] = values[pool].groupby(frame.loc[pool, "date"]).rank(pct=True)
+    outside = ~pool & values.notna()
+    for date in frame.loc[outside, "date"].unique():
+        on_date = frame["date"] == date
+        ref = np.sort(values[pool & on_date].dropna().to_numpy())
+        idx = frame.index[outside & on_date]
+        v = values[idx].to_numpy()
+        less = np.searchsorted(ref, v, side="left")
+        equal = np.searchsorted(ref, v, side="right") - less
+        out[idx] = (less + (equal + 2) / 2) / (len(ref) + 1)
+    return out
+
+
+def live_rank_pool(frame):
+    """The live slate rows that match training's ranking population (the
+    skaters who play): not INJURED, and on a projected line, except that a
+    club with no projected line that day keeps all its healthy skaters."""
+    pool = pd.Series(True, index=frame.index)
+    if "injury_status" in frame.columns:
+        pool &= frame["injury_status"].astype(str).str.upper().ne("INJURED")
+    if "lineup_status" in frame.columns and "club" in frame.columns:
+        projected = frame["lineup_status"].astype(str).str.upper().eq("PROJECTED")
+        club_has = projected.groupby([frame["date"], frame["club"]]).transform("any")
+        pool &= projected | ~club_has
+    return pool
 
 
 def vocabulary(frame, features=DEFAULT_FEATURES):

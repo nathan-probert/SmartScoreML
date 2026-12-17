@@ -54,7 +54,7 @@ def check(bundle, force=False):
     """Print the candidate's facts; return True when it may be deployed."""
     meta = bundle.get("metadata") or {}
     promotion = meta.get("promotion") or {"passed": None, "reason": "no promotion check recorded"}
-    for key in ("train_through", "seed", "lineup_mode", "goalie_mode", "rows", "git_hash", "run_id"):
+    for key in ("train_through", "seed", "lineup_mode", "rank_mode", "goalie_mode", "rows", "git_hash", "run_id"):
         print(f"  {key}: {meta.get(key)}", flush=True)
     print(f"  calibration: {meta.get('calibration')}", flush=True)
     print(f"  promotion: passed={promotion.get('passed')} - {promotion.get('reason')}", flush=True)

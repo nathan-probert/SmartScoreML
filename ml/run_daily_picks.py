@@ -1382,7 +1382,15 @@ def run(event=None, context=None):
     )
     # prevN/rest came published; the same-day projected-units merge and the
     # rank percentiles are all that is left to compute here.
-    frame = ml_features.add_rank_features(ml_features.add_projected_lineup_features(frame))
+    # Rank the way the artifact was trained (artifacts from before rank modes
+    # ranked within the tims group). Day ranks are taken among the skaters
+    # expected to play, the population training ranked among.
+    rank_mode = meta.get("rank_mode") or "group"
+    frame = ml_features.add_projected_lineup_features(frame)
+    pool = ml_features.live_rank_pool(frame) if rank_mode == "day" else None
+    if pool is not None:
+        print(f"rank features: day mode, pool {int(pool.sum())} of {len(frame)} slate rows", flush=True)
+    frame = ml_features.add_rank_features(frame, rank_mode, pool=pool)
     frame = frame[frame["date"].astype(str) == on_date].reset_index(drop=True)
     if not set(bundle["all_features"]).issubset(frame.columns):
         missing = [c for c in bundle["all_features"] if c not in frame.columns]
