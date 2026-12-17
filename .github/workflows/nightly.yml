@@ -8,7 +8,7 @@ name: Nightly ledger and features
 #   features - read the ledger and publish the slate's history-derived
 #              features to ML-Daily-Features-prod (ml/publish_daily_features.py).
 #              Read-only on the ledger.
-# 09:30 UTC = 4:30 AM EST / 5:30 AM EDT, after SmartScore's 08:00 UTC run has
+# 09:17 UTC = 4:17 AM EST / 5:17 AM EDT, after SmartScore's 08:00 UTC run has
 # recorded yesterday's games. docs/ml-ledger-runbook.md.
 #
 # ACTIVE SWITCH: both jobs only run on the schedule when the repository
@@ -17,7 +17,7 @@ name: Nightly ledger and features
 
 on:
   schedule:
-    - cron: '30 9 * * *'
+    - cron: '17 9 * * *'
   workflow_dispatch:
     inputs:
       date:

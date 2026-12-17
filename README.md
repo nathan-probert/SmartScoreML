@@ -19,7 +19,7 @@ contract, and its migrations stay in SmartScore.
 
 | Trigger | Runs |
 | --- | --- |
-| Nightly cron, 09:30 UTC (`nightly.yml`) | **ledger** job: `ml/ledger_job.py` copies yesterday's games from SmartScore's `Lineups-Actual-prod` into the ledger. Then **features** job: `ml/publish_daily_features.py` publishes `ML-Daily-Features-prod` |
+| Nightly cron, 09:17 UTC (`nightly.yml`) | **ledger** job: `ml/ledger_job.py` copies yesterday's games from SmartScore's `Lineups-Actual-prod` into the ledger. Then **features** job: `ml/publish_daily_features.py` publishes `ML-Daily-Features-prod` |
 | Per game: SmartScore's `MLPicksKick` Lambda sends `repository_dispatch` `ml-picks-game` (`ml-picks.yml`) | **picks** job: `ml/run_daily_picks.py`. If the slate has no features yet, the ledger and features steps run first |
 | Manual `workflow_dispatch` | Any of them, for a chosen date |
 
