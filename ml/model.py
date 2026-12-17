@@ -84,7 +84,8 @@ USAGE
         [--refresh] [--split walkforward|kfold|seasons] [--test-seasons 20242025,20252026|all] \
         [--splits 5] [--test-start DATE] [--min-season YEAR] \
         [--train-subset challenge|all] [--model ensemble|hgb|lgbm|extratrees] [--lgbm-config a|b|c]
-        [--lineup none|actual] [--extra none|pp_toi] [--seed N] [--ranker none|lambdarank] [--model-file PATH]
+        [--lineup none|actual] [--extra pp_toi,linemates,vacated] [--seed N]
+        [--ranker none|lambdarank] [--model-file PATH]
 
 Defaults: walkforward over the last three challenge seasons, train-subset all.
 
@@ -104,6 +105,8 @@ import ml_runs
 from ml_config import ENV
 from ml_features import FRAME_SOURCES, LINEUP_MODES, FeatureSet, feature_set, training_frame
 from ml_models import LGBM_CONFIGS
+
+EXTRA_BLOCKS = ("pp_toi", "linemates", "vacated")
 
 
 def main():
@@ -193,10 +196,11 @@ def main():
     )
     parser.add_argument(
         "--extra",
-        choices=["none", "pp_toi"],
-        default="none",
-        help="research feature block on top of the feature set: pp_toi (power-play / even-strength ice time "
-        "from the raw store's shift charts, ml_pp_features; needs make backtrack-load).",
+        type=lambda value: [part.strip() for part in value.split(",") if part.strip()],
+        default=[],
+        help="comma-separated research feature blocks on top of the feature set: pp_toi (power-play / "
+        "even-strength ice time from the raw store's shift charts, ml_pp_features; needs make backtrack-load), "
+        "linemates and vacated (actual-lineup blocks, ml_lineup_features).",
     )
     parser.add_argument("--model-file", type=Path, help="also save pooled out-of-fold rows with predictions here")
     parser.add_argument("--note", default="", help="a short note for the run index (data/runs/index.csv)")
@@ -209,11 +213,23 @@ def main():
         ml_data.use_ledger(args.ledger)
     players, teams, goalies = ml_data.load_frames(args.env, refresh=args.refresh)
     frame = training_frame(players, teams, goalies, source=args.source, starters=ml_data.load_starters())
-    if args.extra == "pp_toi":
+    unknown = sorted(set(args.extra) - set(EXTRA_BLOCKS) - {"none"})
+    if unknown:
+        parser.error(f"unknown --extra block(s): {unknown}; choose from {list(EXTRA_BLOCKS)}")
+    if "pp_toi" in args.extra:
         import ml_pp_features  # noqa: PLC0415  (research block, reads the raw store)
 
         frame = ml_pp_features.add_pp_features(frame)
         features = FeatureSet(features.numeric + tuple(ml_pp_features.PP_FEATURES), features.categorical)
+    lineup_blocks = [block for block in args.extra if block in ("linemates", "vacated")]
+    if lineup_blocks:
+        import ml_lineup_features  # noqa: PLC0415  (research blocks on the actual lineups)
+
+        frame = ml_lineup_features.add_lineup_features(frame, lineup_blocks)
+        added = (ml_lineup_features.LINEMATE_FEATURES if "linemates" in lineup_blocks else []) + (
+            ml_lineup_features.VACATED_FEATURES if "vacated" in lineup_blocks else []
+        )
+        features = FeatureSet(features.numeric + tuple(added), features.categorical)
 
     cover = {
         "date range": f"{frame['date'].min()} .. {frame['date'].max()}",
