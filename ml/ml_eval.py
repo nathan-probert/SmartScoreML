@@ -334,10 +334,13 @@ def mcnemar(picks_a, picks_b):
 
 
 # ---------------------------------------------------------------------------
-# Low-noise metrics. Pick accuracy looks at one player per group per day, so
-# on ~1,500 picks its standard error is ~1.2 points and a paired difference
-# between two models is still ~1 point - larger than any single feature has
-# ever moved it. These metrics score every challenge row instead:
+# Confidence for the deciding metric, plus supporting metrics. The goal is
+# the #1 pick per tims group (pick_acc), and that stays the deciding number.
+# On ~1,500 picks its standard error is ~1.2 points and a paired difference
+# between two models is still ~1 point, so every comparison carries a paired
+# bootstrap interval and P(better). The supporting metrics score every
+# challenge row; they are less noisy but can reward a better ranking lower
+# down the group that never changes the #1 pick:
 #
 #   group_auc - mean over (date, tims) groups of the within-group AUC: the
 #               chance a scorer in the group is ranked above a non-scorer.
@@ -346,7 +349,8 @@ def mcnemar(picks_a, picks_b):
 #   logloss   - mean log loss over challenge rows, probability columns only.
 #
 # paired_bootstrap resamples whole dates (one slate's groups stay together)
-# and reports the A-minus-B difference with a 95% interval for each metric.
+# and reports the A-minus-B difference, a 95% interval and P(better) for
+# each metric.
 # ---------------------------------------------------------------------------
 
 PROBABILITY_METHODS = ("hgb", "logreg", "lgbm", "deployed", "extratrees")
@@ -406,8 +410,8 @@ def date_table(rows, col):
 def _metrics_from(table):
     totals = table.sum()
     metrics = {
-        "group_auc": totals["auc_sum"] / totals["auc_n"] if totals["auc_n"] else np.nan,
         "pick_acc": 100 * totals["hits"] / totals["picks"] if totals["picks"] else np.nan,
+        "group_auc": totals["auc_sum"] / totals["auc_n"] if totals["auc_n"] else np.nan,
         "top3_acc": 100 * totals["top3_hits"] / totals["top3"] if totals["top3"] else np.nan,
     }
     if "ll_sum" in table and totals.get("ll_n", 0):
@@ -423,8 +427,10 @@ def rank_metrics(rows, methods):
 def paired_bootstrap(table_a, table_b, samples=BOOTSTRAP_SAMPLES, seed=0):
     """A minus B for each shared metric, resampling dates both tables share.
 
-    Returns {metric: {"diff", "lo", "hi"}} (95% percentile interval). A gain
-    is credible when the interval clears zero."""
+    Returns {metric: {"diff", "lo", "hi", "p_better"}}: the 95% percentile
+    interval and the share of resamples where A beats B (higher is better
+    for every metric except logloss, where lower is). pick_acc - the #1 pick
+    per group - is the deciding metric; the rest are supporting evidence."""
     dates = table_a.index.intersection(table_b.index)
     if not len(dates):
         raise ValueError("paired_bootstrap: the two tables share no dates")
@@ -445,7 +451,12 @@ def paired_bootstrap(table_a, table_b, samples=BOOTSTRAP_SAMPLES, seed=0):
         for k, values in draws.items():
             values.append(ma[k] - mb[k])
     return {
-        k: {"diff": base[k], "lo": float(np.percentile(v, 2.5)), "hi": float(np.percentile(v, 97.5))}
+        k: {
+            "diff": base[k],
+            "lo": float(np.percentile(v, 2.5)),
+            "hi": float(np.percentile(v, 97.5)),
+            "p_better": float(np.mean(np.array(v) < 0) if k == "logloss" else np.mean(np.array(v) > 0)),
+        }
         for k, v in draws.items()
     }
 
@@ -454,7 +465,7 @@ def report_rank_metrics(out_rows, methods, baseline="hgpg", samples=BOOTSTRAP_SA
     """Print the low-noise table and every method vs ``baseline``; returns
     (metrics, comparisons) for the run log."""
     metrics = rank_metrics(out_rows, methods)
-    print("\nlow-noise metrics on every challenge row (group_auc = mean within-group AUC):")
+    print("\npick_acc (#1 per group, deciding) and supporting metrics (group_auc = mean within-group AUC):")
     print(pd.DataFrame(metrics).T.round(4).to_string())
     comparisons = {}
     if baseline in out_rows:
@@ -465,6 +476,9 @@ def report_rank_metrics(out_rows, methods, baseline="hgpg", samples=BOOTSTRAP_SA
                 continue
             result = paired_bootstrap(date_table(out_rows, method), base_table, samples=samples)
             comparisons[method] = result
-            txt = "  ".join(f"{k} {v['diff']:+.4f} [{v['lo']:+.4f}, {v['hi']:+.4f}]" for k, v in result.items())
+            txt = "  ".join(
+                f"{k} {v['diff']:+.4f} [{v['lo']:+.4f}, {v['hi']:+.4f}] P(better)={v['p_better']:.2f}"
+                for k, v in result.items()
+            )
             print(f"  {method:9s} {txt}")
     return metrics, comparisons

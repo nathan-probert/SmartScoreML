@@ -6,14 +6,16 @@ comparing the two run folders' out-of-fold rows:
     uv run python ml/compare_runs.py data/runs/<candidate> data/runs/<base> \
         [--method deployed] [--base-method deployed] [--samples 2000]
 
-Prints group_auc / pick_acc / top3_acc (and logloss for probability
-columns) for each run, then candidate-minus-base with a 95% interval from a
+Prints pick_acc (the #1 pick per tims group, the deciding metric) and the
+supporting group_auc / top3_acc (and logloss for probability columns) for
+each run, then candidate-minus-base with a 95% interval and P(better) from a
 paired bootstrap over the dates both runs scored. Only rows present in both
 runs (same date, player, tims group) are compared, so a run whose frame
 dropped or added players is still compared like for like.
 
-Adoption rule (see ml/README.md): the group_auc interval clears zero and
-pick_acc does not go down.
+Adoption rule (see the README): pick_acc goes up with P(better) >= 0.90.
+The supporting metrics explain a result; they never adopt a feature on
+their own.
 """
 
 import argparse
@@ -25,6 +27,9 @@ import pandas as pd
 import ml_eval
 
 KEYS = ["date", "player_id", "tims"]
+# A candidate is adopted when its #1-pick accuracy beats the base in at least
+# this share of the paired bootstrap resamples.
+ADOPT_P_BETTER = 0.90
 
 
 def load_rows(run):
@@ -56,6 +61,7 @@ def compare(rows_a, rows_b, method="deployed", base_method=None, samples=ml_eval
         "candidate": ml_eval._metrics_from(table_a),
         "base": ml_eval._metrics_from(table_b),
         "diff": ml_eval.paired_bootstrap(table_a, table_b, samples=samples, seed=seed),
+        "adopt_rule": f"pick_acc diff > 0 and P(better) >= {ADOPT_P_BETTER}",
     }
 
 
@@ -75,10 +81,16 @@ def main():
         return
     print(f"{result['rows']:,} shared challenge rows over {result['dates']} dates")
     print(pd.DataFrame({"candidate": result["candidate"], "base": result["base"]}).round(4).to_string())
-    print("\ncandidate - base (diff [95% interval]; logloss: lower is better):")
+    print("\ncandidate - base (diff [95% interval], P(candidate better); logloss: lower is better):")
     for key, value in result["diff"].items():
-        flag = "  <- clears zero" if value["lo"] > 0 or value["hi"] < 0 else ""
-        print(f"  {key:9s} {value['diff']:+.4f} [{value['lo']:+.4f}, {value['hi']:+.4f}]{flag}")
+        role = "deciding" if key == "pick_acc" else "supporting"
+        print(
+            f"  {key:9s} {value['diff']:+.4f} [{value['lo']:+.4f}, {value['hi']:+.4f}] "
+            f"P(better)={value['p_better']:.2f}  ({role})"
+        )
+    pick = result["diff"]["pick_acc"]
+    verdict = "ADOPT" if pick["diff"] > 0 and pick["p_better"] >= ADOPT_P_BETTER else "do not adopt"
+    print(f"\nverdict on #1-pick accuracy: {verdict} (needs a gain with P(better) >= {ADOPT_P_BETTER:.2f})")
 
 
 if __name__ == "__main__":
