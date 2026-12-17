@@ -578,7 +578,7 @@ def projected_lineup_features(frame):
     )
 
 
-def add_derived(frame, teams, source="sqlite", pregame_date=None):
+def add_derived(frame, teams, source="sqlite", pregame_date=None, rank_mode="group"):
     """V2 features layered onto the joined frame. Everything stays pre-game.
 
     Composed of add_history_features (prevN/rest/shot block - the half the
@@ -586,7 +586,7 @@ def add_derived(frame, teams, source="sqlite", pregame_date=None):
     add_rank_features (the same-day percentiles, always computed live).
     Training runs the whole composition; the daily run's small-table path
     runs ONLY add_rank_features - the history half arrives published."""
-    return add_rank_features(add_history_features(frame, teams, source=source, pregame_date=pregame_date))
+    return add_rank_features(add_history_features(frame, teams, source=source, pregame_date=pregame_date), rank_mode)
 
 
 def add_history_features(frame, teams, source="sqlite", pregame_date=None):
@@ -700,16 +700,75 @@ def add_projected_lineup_features(frame):
     )
 
 
-def add_rank_features(frame):
+RANK_MODES = ("group", "day", "fabricated")
+RANK_RATES = ("gpg", "hgpg", "five_gpg", "ppg")
+
+
+def fabricated_groups(frame):
+    """Tims-like groups for dates that have none (before 2021-12-09, and any
+    day the challenge skipped), so the within-group ranks exist there too.
+
+    Each date's players are ordered by a tier score (hgpg, falling back to
+    gpg, highest first) and cut into contiguous groups 1, 2, 3; everyone
+    after them is left out, as on a real challenge day. Group sizes are each
+    group's median share of the day's players on the real challenge days.
+    Real groups are never replaced. Returns the group per row (0 = none).
+    """
+    tims = frame["tims"].fillna(0).astype(int)
+    day_size = frame.groupby("date")["player_id"].transform("size")
+    real_days = frame.loc[tims.isin([1, 2, 3]), "date"].unique()
+    on_real = frame["date"].isin(real_days)
+    if not len(real_days):
+        return tims
+    shares = []
+    for group in (1, 2, 3):
+        per_day = (tims[on_real] == group).groupby(frame.loc[on_real, "date"]).mean()
+        shares.append(float(per_day.median()))
+    score = pd.to_numeric(frame["hgpg"], errors="coerce").fillna(pd.to_numeric(frame["gpg"], errors="coerce"))
+    order = score.fillna(-np.inf).groupby(frame["date"]).rank(method="first", ascending=False)
+    cut1 = (day_size * shares[0]).round()
+    cut2 = cut1 + (day_size * shares[1]).round()
+    cut3 = cut2 + (day_size * shares[2]).round()
+    fabricated = np.select([order <= cut1, order <= cut2, order <= cut3], [1, 2, 3], default=0)
+    fabricated = pd.Series(fabricated, index=frame.index)
+    # How close the rule comes to the real groups, measured on the real days.
+    real_rows = on_real & tims.isin([1, 2, 3])
+    if real_rows.any():
+        agree = (fabricated[real_rows] == tims[real_rows]).mean()
+        print(
+            f"fabricated groups: shares g1/g2/g3 = {shares[0]:.3f}/{shares[1]:.3f}/{shares[2]:.3f} of each day's "
+            f"players; the rule puts {agree:.1%} of real group rows in their real group",
+            flush=True,
+        )
+    return tims.where(on_real, fabricated)
+
+
+def add_rank_features(frame, mode="group"):
     """The same-day half of add_derived: rank_* percentiles of the four
-    rates within the day's tims group. Only that day's pre-game stats enter
-    the ranking, and a date-blocked fold holds the whole slate out
-    together, so no train row ever contributes to a test row's rank."""
+    rates. Only that day's pre-game stats enter the ranking, and a
+    date-blocked fold holds the whole slate out together, so no train row
+    ever contributes to a test row's rank.
+
+    group      - within the day's real tims group (the original rule);
+                 rows outside a group, and every day before the challenge
+                 began, get no rank
+    day        - within everyone playing that day, for every row
+    fabricated - within the real group, or within a Tims-like group
+                 (fabricated_groups) on days with none; a live slate always
+                 has real groups, so live this is the same as group
+    """
+    if mode not in RANK_MODES:
+        raise ValueError(f"unknown rank mode: {mode}")
     n_rows = len(frame)
-    # Within (date, tims group) percentiles of the four rates.
-    groups = frame[frame["tims"].isin([1, 2, 3])]
-    for col in ("gpg", "hgpg", "five_gpg", "ppg"):
-        frame[f"rank_{col}"] = groups.groupby(["date", "tims"])[col].rank(pct=True)
+    if mode == "day":
+        for col in RANK_RATES:
+            frame[f"rank_{col}"] = frame.groupby("date")[col].rank(pct=True)
+    else:
+        group = frame["tims"] if mode == "group" else fabricated_groups(frame)
+        keys = [frame["date"], group]
+        in_group = group.isin([1, 2, 3])
+        for col in RANK_RATES:
+            frame[f"rank_{col}"] = frame[col].where(in_group).groupby(keys).rank(pct=True)
 
     if len(frame) != n_rows:
         raise RuntimeError(f"add_rank_features changed row count: {n_rows} -> {len(frame)}")
@@ -744,10 +803,10 @@ def categorise(train, test, features=DEFAULT_FEATURES):
     return encode(train, vocab, features), encode(test, vocab, features)
 
 
-def training_frame(players, teams, goalies, source="supabase", starters=None, pregame_date=None):
+def training_frame(players, teams, goalies, source="supabase", starters=None, pregame_date=None, rank_mode="group"):
     """The one feature build: join (build_frame) then every derived feature
     (add_derived). Training, the backtest and the nightly publisher all call
     this; the publisher passes ``pregame_date`` for its not-yet-played slate
     rows."""
     frame = build_frame(players, teams, goalies, source=source, starters=starters)
-    return add_derived(frame, teams, source=source, pregame_date=pregame_date)
+    return add_derived(frame, teams, source=source, pregame_date=pregame_date, rank_mode=rank_mode)
