@@ -56,14 +56,14 @@
 ## Flow
 
 ```
-nightly (GitHub Actions, 09:30 UTC / 04:30 ET, nightly.yml):
+daily (ml-picks.yml, on the first kick of the day from SmartScore's 3 AM run; nightly.yml runs the same steps by hand):
   ledger job:
     Storage: ml/ledger/<season>.sqlite.gz (14 files, write-once for history)
     -> pull: materialize the working ledger (~183 MB SQLite on the runner)
     -> sync: last 7 days of Lineups-Actual-prod (written by SmartScore)
     -> push: re-split; upload only the season files whose bytes changed
   features job (after the ledger job):
-    -> pull (read-only) -> compute: tomorrow's slate features
+    -> pull (read-only) -> compute: today's slate features (nightly.yml by hand: tomorrow's unless --date)
     -> publish: ML-Daily-Features-prod upsert (~700 rows)
 
 daily kicks (unchanged schedule, ~15/day):
