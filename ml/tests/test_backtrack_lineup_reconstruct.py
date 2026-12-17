@@ -200,3 +200,23 @@ def test_a_one_sided_overtime_period_is_skipped_not_crashed():
 
     assert result[1]["lineup_unit"] == result[2]["lineup_unit"] == result[3]["lineup_unit"] == "F1"
     assert result[4]["lineup_unit"] == result[5]["lineup_unit"] == result[6]["lineup_unit"] == "F2"
+
+
+def test_strength_seconds_split_player_and_team_time():
+    shifts, positions = _game()
+    players, teams = lineup_reconstruct.strength_seconds(shifts, positions)
+    # 01:00-03:00 is the only power play: home five against away four.
+    assert teams[100] == {"even": 840, "pp": 120, "pk": 0}
+    assert teams[200] == {"even": 840, "pp": 0, "pk": 120}
+    assert players[1] == {"team_id": 100, "even": 480, "pp": 120, "pk": 0}
+    assert players[4] == {"team_id": 100, "even": 360, "pp": 120, "pk": 0}
+    assert players[30]["pk"] == 120 and players[43]["pk"] == 0
+
+
+def test_strength_seconds_drop_goalies():
+    shifts, positions = _game()
+    shifts = [*shifts, _shift(99, 200, "00:00", "16:00")]
+    positions = {**positions, 99: "G"}
+    players, teams = lineup_reconstruct.strength_seconds(shifts, positions)
+    assert 99 not in players
+    assert teams[100]["pp"] == 120
