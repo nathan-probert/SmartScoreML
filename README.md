@@ -83,6 +83,11 @@ season, then compare the two run folders:
 Adopt a feature only when the `group_auc` interval clears zero and
 `pick_acc` does not go down.
 
+No prod key on a local machine is needed: the manual **Backtest** workflow
+(`.github/workflows/backtest.yml`) runs the base and an optional candidate
+backtest in Actions, compares them, and puts the result in the job summary.
+It only reads Storage.
+
 ## Cutover
 
 SmartScore keeps running its own copy of this workflow until the switch, and
