@@ -2,7 +2,9 @@ name: ML Daily Picks
 
 # Scores today's slate and writes the ML stat onto the site's own Picks-{ENV}
 # rows (stat_update only: no wipe, no insert), plus today's top 3 into
-# Historic-Picks-{ENV}. ml/run_daily_picks.py, docs/ml-picks-runbook.md.
+# Historic-Picks-{ENV} on the day's final run (kicks after SmartScore's
+# lineup watcher locks the picks carry final=true). ml/run_daily_picks.py,
+# docs/ml-picks-runbook.md.
 #
 # Two jobs:
 #   features - one cheap read of ML-Daily-Features-prod; when the slate date
@@ -26,6 +28,11 @@ on:
         default: ''
       dry:
         description: 'Smoke run: assemble the picks, skip the Picks write'
+        type: boolean
+        required: false
+        default: false
+      final:
+        description: "Picks are locked: write today's top 3 to Historic-Picks (once per date)"
         type: boolean
         required: false
         default: false
@@ -156,13 +163,14 @@ jobs:
           echo "env: ${RESOLVED}"
           echo "picks_env=${RESOLVED}" >> "$GITHUB_OUTPUT"
 
-      # The kick's client_payload carries {date, dry}; manual inputs win.
+      # The kick's client_payload carries {date, dry, final}; manual inputs win.
       # Repeat kicks for a date are expected: each is an idempotent
       # stat-only PATCH of the current slate.
       - name: Run the daily ML picks pass
         env:
           DISPATCH_DATE: ${{ inputs.date || github.event.client_payload.date }}
           DISPATCH_DRY: ${{ inputs.dry || github.event.client_payload.dry }}
+          DISPATCH_FINAL: ${{ inputs.final || github.event.client_payload.final }}
           ENV: ${{ steps.picks_env.outputs.picks_env }}
         run: |
           ARGS="--env ${ENV}"
@@ -172,5 +180,8 @@ jobs:
           if [ "${DISPATCH_DRY}" == "true" ]; then
             ARGS="${ARGS} --dry"
           fi
-          echo "Trigger context: ${{ github.event_name }} (date:'${DISPATCH_DATE}' dry:'${DISPATCH_DRY}')"
+          if [ "${DISPATCH_FINAL}" == "true" ]; then
+            ARGS="${ARGS} --final"
+          fi
+          echo "Trigger context: ${{ github.event_name }} (date:'${DISPATCH_DATE}' dry:'${DISPATCH_DRY}' final:'${DISPATCH_FINAL}')"
           uv run --with lightgbm==4.7.0 python ml/run_daily_picks.py ${ARGS}

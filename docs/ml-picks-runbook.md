@@ -667,6 +667,17 @@ TRUTH for "restart the pipeline ~5 minutes after every distinct game start";
 the ML picks pass runs on the GitHub Actions runner, kicked from the END of
 the pipeline run itself.
 
+### 9.0 Final run and Historic-Picks (Dec 2026)
+
+SmartScore's lineup watcher (`LineupWatch-{ENV}`, every 15 min from 10 AM
+ET) locks the day's picks once the NHL.com lineups article covers every game,
+or 30 to 45 minutes before the first puck drop at the latest. Every kick from
+a pipeline run that started after the lock carries `final: true`, which the
+workflow passes as `--final`. Only a final run writes today's top 3 into
+`Historic-Picks-{ENV}` (still once per date, so the first final run wins).
+Earlier runs only stat-fill `Picks-{ENV}` for the site. To write history by
+hand, dispatch the workflow with `final` checked.
+
 ### 9.1 The new chain (Per-game kick)
 
 * **Chain:** per-game `TriggerStateMachineAt_*-{ENV}` rule (created by

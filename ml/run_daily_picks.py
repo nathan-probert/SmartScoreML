@@ -84,13 +84,16 @@ Owner rules this script implements (docs/ml-picks-runbook.md):
 Manual trigger: the workflow's ``date`` input (or ``--date YYYY-MM-DD``)
 overrides ET-today; ``dry``/``--dry`` skips the Picks write (smoke run).
 
-THE THREE CLI KNOBS - the module's ENTIRE accepted surface (main() below
+THE CLI KNOBS - the module's ENTIRE accepted surface (main() below
 rejects anything else) - and what is hard-pinned instead:
 
   * ``--date YYYY-MM-DD`` (default: ET-today) - the slate date;
   * ``--dry`` - smoke run: assemble + log the top-3 picks and the run is
     read-only end to end (no stat PATCHes, the backfill step LISTS the
     missing days without writes);
+  * ``--final`` - the day's picks are locked (SmartScore's lineup watcher
+    sets ``final`` on every kick after the lock): only a final run writes
+    today's top 3 into Historic-Picks, once per date;
   * ``--env dev|prod`` - WHICH Picks table the stat fill targets. DEFAULT:
     the process env's ``ENV`` at import time (config.ENV,
     ``os.environ.get("ENV", "dev")``): the workflow binds the job/step
@@ -229,7 +232,7 @@ EXPECTED_PICKS = 3
 REMOVE_KEYS = ["ppg"]
 
 # ---------------------------------------------------------------- env knobs
-# The CLI's EXACTLY-three knobs are --date / --dry / --env (main() below);
+# The CLI's knobs are --date / --dry / --final / --env (main() below);
 # everything this module used to expose as an axis is now a hard pin:
 #   write   -> module-global ENV (config.ENV; the process env the workflow
 #              binds), overridable ONLY by --env dev|prod: an explicit --env
@@ -947,6 +950,13 @@ def _historic_pick_columns(env):
     return ["id", "date", "player_id", "name", "team_name", "tims", "stat"]
 
 
+def writes_history(event):
+    """Only the day's final run (after SmartScore locks the picks) writes
+    Historic-Picks. Earlier runs are provisional: the site shows them, but
+    history waits for the run made once the lineups are in."""
+    return bool((event or {}).get("final"))
+
+
 def write_historic_picks_if_missing(picks, on_date, env):
     """Idempotently write the ML top-3 picks to Historic-Picks-{env}.
 
@@ -1482,7 +1492,9 @@ def run(event=None, context=None):
     picks = site_top_picks(sim)
     validate_picks(picks, on_date)
     rows = pick_rows_to_picks_db(picks)
-    if not dry:
+    if not dry and not writes_history(event):
+        print(f"Historic-Picks-{ENV}: not written (picks not locked yet for {on_date})", flush=True)
+    elif not dry:
         try:
             write_historic_picks_if_missing(picks, on_date, ENV)
         except Exception as exc:  # noqa: BLE001
@@ -1567,13 +1579,16 @@ handler = run
 
 
 def main(argv=None):
-    """The CLI: EXACTLY three knobs (module docstring, THE THREE CLI KNOBS) -
-    --date, --dry, --env. Nothing else is accepted (argparse exits 2 on any
+    """The CLI knobs (module docstring, THE CLI KNOBS) -
+    --date, --dry, --final, --env. Nothing else is accepted (argparse exits 2 on any
     other flag, e.g. the removed --write-mode/--source-env/--history-env).
     Source (prod) and history (the shared ledger) are hard pins, not knobs."""
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--date", default=None, help="slate date YYYY-MM-DD (default: ET-today)")
     parser.add_argument("--dry", action="store_true", help="smoke run: assemble picks, skip the Picks write")
+    parser.add_argument(
+        "--final", action="store_true", help="the day's picks are locked: write today's top 3 to Historic-Picks"
+    )
     parser.add_argument(
         "--env",
         choices=ENV_CHOICES,
@@ -1590,6 +1605,8 @@ def main(argv=None):
         event["date"] = args.date
     if args.dry:
         event["dry"] = True
+    if args.final:
+        event["final"] = True
     if args.env:
         # The --env override rebinds the module-global write env the writer,
         # the gap-fill and the live-table helpers all capture - a single,

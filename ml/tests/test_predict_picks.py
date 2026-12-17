@@ -1320,7 +1320,7 @@ def test_env_prod_stat_fills_picks_prod(env_vars, prediction_tables, monkeypatch
     assert "write: Picks-prod" in out
 
 
-def test_cli_has_exactly_three_knobs(monkeypatch):
+def test_cli_has_exactly_four_knobs(monkeypatch):
     """(c) The CLI accepted surface is EXACTLY --date / --dry / --env: a
     removed knob (--write-mode, --source-env, --history-env, --artifact, the
     --s3-*/--storage-* overrides) is REJECTED by argparse (SystemExit), and
@@ -1331,6 +1331,8 @@ def test_cli_has_exactly_three_knobs(monkeypatch):
 
     mod.main(["--date", "2026-10-23", "--dry"])
     assert events[0] == {"date": "2026-10-23", "dry": True}
+    mod.main(["--date", "2026-10-23", "--final"])
+    assert events[1] == {"date": "2026-10-23", "final": True}
     assert "write_mode" not in events[0] and "source_env" not in events[0] and "history_env" not in events[0]
 
     for removed in (
@@ -1594,3 +1596,10 @@ def test_last_actual_lineups_reads_the_latest_earlier_game(monkeypatch, tmp_path
     monkeypatch.setattr(mod.ml_ledger, "_storage", lambda: storage)
     last = mod.last_actual_lineups("2026-12-17")
     assert last.to_dict("records") == [{"player_id": 7, "lineup_unit": "F1", "pp_unit": "PP1"}]
+
+
+def test_only_the_final_run_writes_history():
+    assert mod.writes_history({"date": "2026-12-17", "final": True}) is True
+    assert mod.writes_history({"date": "2026-12-17"}) is False
+    assert mod.writes_history({"final": False}) is False
+    assert mod.writes_history(None) is False
