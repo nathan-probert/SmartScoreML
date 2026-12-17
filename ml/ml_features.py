@@ -815,8 +815,10 @@ def live_rank_pool(frame):
         pool &= frame["injury_status"].astype(str).str.upper().ne("INJURED")
     if "lineup_status" in frame.columns and "club" in frame.columns:
         projected = frame["lineup_status"].astype(str).str.upper().eq("PROJECTED")
-        club_has = projected.groupby([frame["date"], frame["club"]]).transform("any")
-        pool &= projected | ~club_has
+        # dropna=False: a slate row with no club (no published feature row)
+        # must not turn the mask into floats
+        club_has = projected.groupby([frame["date"], frame["club"]], dropna=False).transform("any")
+        pool &= projected | ~club_has.fillna(False).astype(bool)
     return pool
 
 

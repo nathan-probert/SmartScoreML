@@ -103,3 +103,18 @@ def test_live_rank_pool_drops_injured_and_off_lineup_skaters():
     # none, so every healthy MTL skater stays.
     assert pool.tolist() == [True, False, False, False, True, False]
     assert ml_features.live_rank_pool(slate.drop(columns=["injury_status", "lineup_status"])).all()
+
+
+def test_live_rank_pool_handles_a_row_without_a_club():
+    # a same-day call-up with no published feature row has no club
+    slate = pd.DataFrame(
+        {
+            "date": "2026-12-17",
+            "club": ["TOR", "TOR", None],
+            "injury_status": ["HEALTHY", "HEALTHY", "HEALTHY"],
+            "lineup_status": ["PROJECTED", "UNKNOWN", "UNKNOWN"],
+        }
+    )
+    pool = ml_features.live_rank_pool(slate)
+    assert pool.dtype == bool
+    assert pool.tolist() == [True, False, True]
