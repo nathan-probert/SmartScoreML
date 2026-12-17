@@ -84,7 +84,7 @@ USAGE
         [--refresh] [--split walkforward|kfold|seasons] [--test-seasons 20242025,20252026|all] \
         [--splits 5] [--test-start DATE] [--min-season YEAR] \
         [--train-subset challenge|all] [--model ensemble|hgb|lgbm|extratrees] [--lgbm-config a|b|c]
-        [--lineup none|actual] [--seed N] [--ranker none|lambdarank] [--model-file PATH]
+        [--lineup none|actual] [--extra none|pp_toi] [--seed N] [--ranker none|lambdarank] [--model-file PATH]
 
 Defaults: walkforward over the last three challenge seasons, train-subset all.
 
@@ -102,7 +102,7 @@ import ml_data
 import ml_eval
 import ml_runs
 from ml_config import ENV
-from ml_features import FRAME_SOURCES, LINEUP_MODES, feature_set, training_frame
+from ml_features import FRAME_SOURCES, LINEUP_MODES, FeatureSet, feature_set, training_frame
 from ml_models import LGBM_CONFIGS
 
 
@@ -191,6 +191,13 @@ def main():
         help="supabase (default): the ledger, the same rows the nightly publisher reads; "
         "sqlite: the raw NHL store's player_games for clubs and the shot block (research only).",
     )
+    parser.add_argument(
+        "--extra",
+        choices=["none", "pp_toi"],
+        default="none",
+        help="research feature block on top of the feature set: pp_toi (power-play / even-strength ice time "
+        "from the raw store's shift charts, ml_pp_features; needs make backtrack-load).",
+    )
     parser.add_argument("--model-file", type=Path, help="also save pooled out-of-fold rows with predictions here")
     parser.add_argument("--note", default="", help="a short note for the run index (data/runs/index.csv)")
     parser.add_argument("--push-run", action="store_true", help="also upload the run folder to Storage ml/runs/")
@@ -202,6 +209,11 @@ def main():
         ml_data.use_ledger(args.ledger)
     players, teams, goalies = ml_data.load_frames(args.env, refresh=args.refresh)
     frame = training_frame(players, teams, goalies, source=args.source, starters=ml_data.load_starters())
+    if args.extra == "pp_toi":
+        import ml_pp_features  # noqa: PLC0415  (research block, reads the raw store)
+
+        frame = ml_pp_features.add_pp_features(frame)
+        features = FeatureSet(features.numeric + tuple(ml_pp_features.PP_FEATURES), features.categorical)
 
     cover = {
         "date range": f"{frame['date'].min()} .. {frame['date'].max()}",

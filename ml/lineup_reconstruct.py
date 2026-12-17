@@ -138,11 +138,13 @@ def _accumulate(shifts):
 
     Returns ``(pair_toi, player_toi)`` where ``pair_toi[team][frozenset({a, b})]``
     is shared seconds tagged 'even'/'pp', and ``player_toi[team][pid]`` is
-    {'even': s, 'pp': s}. Teams are keyed by the shift's teamId, so a traded
+    {'even': s, 'pp': s, 'pk': s}; ``team_toi[team]`` is the clock seconds
+    the team spent in each bucket. Teams are keyed by the shift's teamId, so a traded
     player's two stints in one game stay on the right sides.
     """
     pair_toi = {}
     player_toi = {}
+    team_toi = {}
 
     by_period = {}
     for shift in shifts:
@@ -209,6 +211,8 @@ def _accumulate(shifts):
             strength = _classify_strength(len(home_on), len(away_on))
 
             for team_id, on_ice in ((home_team, home_on), (away_team, away_on)):
+                # Clock time per strength bucket, counted once per team (the
+                # player sums count each second once per skater on the ice).
                 # The short side of a power play accumulates into 'pk', which no
                 # clustering reads: shorthanded time is real ice time together
                 # but it is not a line, and folding it into 'even' would fuse
@@ -221,6 +225,8 @@ def _accumulate(shifts):
                     bucket = "pk"
 
                 maps_pairs, maps_players = _team_maps(team_id)
+                team_totals = team_toi.setdefault(team_id, {"even": 0, "pp": 0, "pk": 0})
+                team_totals[bucket] += duration
 
                 for pid in on_ice:
                     bucket_totals = maps_players.setdefault(pid, {"even": 0, "pp": 0, "pk": 0})
@@ -233,7 +239,7 @@ def _accumulate(shifts):
                         entry = maps_pairs.setdefault(key, {"even": 0, "pp": 0, "pk": 0})
                         entry[bucket] += duration
 
-    return pair_toi, player_toi
+    return pair_toi, player_toi, team_toi
 
 
 def _cluster(member_ids, pair_weights, target_count, max_size):
@@ -316,7 +322,7 @@ def reconstruct_game(shifts, positions):
     shifts = [shift for shift in shifts if positions.get(shift.get("playerId")) != "G"]
     shifts = _normalize_shifts(shifts)
 
-    pair_toi, player_toi = _accumulate(shifts)
+    pair_toi, player_toi, _ = _accumulate(shifts)
     assignments = {}
 
     for team_id, skaters in player_toi.items():
@@ -364,3 +370,21 @@ def reconstruct_game(shifts, positions):
             }
 
     return assignments
+
+
+def strength_seconds(shifts, positions):
+    """Ice time by strength for one game, from the same sweep as the lineups.
+
+    Returns ``(players, teams)``: ``players[player_id]`` is {"team_id",
+    "even", "pp", "pk"} seconds; ``teams[team_id]`` is {"even", "pp", "pk"}
+    clock seconds (a team's "pp" is its power-play time, its "pk" the time
+    it spent shorthanded). Goalies are dropped first, as in reconstruct_game.
+    """
+    shifts = [shift for shift in shifts if positions.get(shift.get("playerId")) != "G"]
+    shifts = _normalize_shifts(shifts)
+    _, player_toi, team_toi = _accumulate(shifts)
+    players = {}
+    for team_id, skaters in player_toi.items():
+        for player_id, totals in skaters.items():
+            players[player_id] = {"team_id": team_id, **totals}
+    return players, team_toi
