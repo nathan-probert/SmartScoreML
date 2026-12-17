@@ -1,6 +1,6 @@
 name: Nightly ledger and features
 
-# Two jobs, one after the other, once a night:
+# Two jobs, one after the other:
 #   ledger   - copy yesterday's games from SmartScore's Lineups-Actual-prod
 #              (box score lines, actual lineups, goalie starters) into the
 #              training ledger in Supabase Storage (ml/ledger_job.py). No NHL
@@ -8,16 +8,15 @@ name: Nightly ledger and features
 #   features - read the ledger and publish the slate's history-derived
 #              features to ML-Daily-Features-prod (ml/publish_daily_features.py).
 #              Read-only on the ledger.
-# 09:30 UTC = 4:30 AM EST / 5:30 AM EDT, after SmartScore's 08:00 UTC run has
-# recorded yesterday's games. docs/ml-ledger-runbook.md.
 #
-# ACTIVE SWITCH: both jobs only run on the schedule when the repository
-# variable ML_PICKS_ACTIVE is 'true' (the on/off switch).
-# Manual runs are never gated.
+# MANUAL ONLY. The daily run no longer comes from a cron (GitHub fired it 6
+# to 10 hours late). SmartScore's 3 AM pipeline ends with a kick to
+# ml-picks.yml, and the first kick of the day finds no features for today,
+# so ml-picks.yml runs the same ledger + features steps for today and then
+# scores the picks, in order. Use this workflow for backfills (`since`) and
+# re-publishing a date by hand. docs/ml-ledger-runbook.md.
 
 on:
-  schedule:
-    - cron: '30 9 * * *'
   workflow_dispatch:
     inputs:
       date:
@@ -50,7 +49,6 @@ env:
 
 jobs:
   ledger:
-    if: github.event_name == 'workflow_dispatch' || vars.ML_PICKS_ACTIVE == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -72,7 +70,6 @@ jobs:
     # exists (yesterday is picked up by the next night's 7-day lookback).
     if: >-
       always() &&
-      (github.event_name == 'workflow_dispatch' || vars.ML_PICKS_ACTIVE == 'true') &&
       needs.ledger.result != 'cancelled' && needs.ledger.result != 'skipped'
     runs-on: ubuntu-latest
     timeout-minutes: 30

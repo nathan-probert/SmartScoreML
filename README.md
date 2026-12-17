@@ -19,8 +19,8 @@ contract, and its migrations stay in SmartScore.
 
 | Trigger | Runs |
 | --- | --- |
-| Nightly cron, 09:30 UTC (`nightly.yml`) | **ledger** job: `ml/ledger_job.py` copies yesterday's games from SmartScore's `Lineups-Actual-prod` into the ledger. Then **features** job: `ml/publish_daily_features.py` publishes `ML-Daily-Features-prod` |
-| Per game: SmartScore's `MLPicksKick` Lambda sends `repository_dispatch` `ml-picks-game` (`ml-picks.yml`) | **picks** job: `ml/run_daily_picks.py`. If the slate has no features yet, the ledger and features steps run first |
+| Per run: SmartScore's `MLPicksKick` Lambda sends `repository_dispatch` `ml-picks-game` (`ml-picks.yml`) | **picks** job: `ml/run_daily_picks.py`. If today has no features yet, the ledger step (`ml/ledger_job.py`, copies yesterday's games from SmartScore's `Lineups-Actual-prod`) and the features step (`ml/publish_daily_features.py`, publishes `ML-Daily-Features-prod`) run first. That happens on the first kick of the day, from SmartScore's 3 AM run, so it replaces the old nightly cron |
+| Manual `workflow_dispatch` of `nightly.yml` | The ledger and features steps alone, for backfills (`since`) or re-publishing a date |
 | Manual `workflow_dispatch` | Any of them, for a chosen date |
 
 SmartScore collects all game data from the NHL (box score lines, actual
@@ -103,6 +103,6 @@ candidate that failed its check unless `force` is set.
 
 This repo has run the picks since the Dec 2026 cutover, and SmartScore's old
 copy is gone. The repository variable `ML_PICKS_ACTIVE` is the on/off switch:
-the scheduled nightly jobs and the kicked picks job only run while it is
+the kicked picks job (and its ledger and features steps) only runs while it is
 `true`. Manual runs are never gated. SmartScore's `MLPicksKick` sends every
 kick here.

@@ -5,11 +5,13 @@ name: ML Daily Picks
 # Historic-Picks-{ENV}. ml/run_daily_picks.py, docs/ml-picks-runbook.md.
 #
 # Two jobs:
-#   features - a self-heal: one cheap read of ML-Daily-Features-prod; only
-#              when the slate date has no rows (the nightly workflow missed
-#              it) does it run the ledger job and publish the features first;
+#   features - one cheap read of ML-Daily-Features-prod; when the slate date
+#              has no rows (the first kick of the day, from SmartScore's
+#              3 AM run) it runs the ledger job and publishes today's
+#              features first. This is the daily ledger + features run;
+#              nightly.yml is manual only;
 #   picks    - the scoring pass itself.
-# The nightly ledger and features jobs live in nightly.yml.
+# nightly.yml runs the ledger and features steps alone, by hand.
 
 on:
   # Per-game kicks: SmartScore's pipeline ends every run with KickMLPicks,
