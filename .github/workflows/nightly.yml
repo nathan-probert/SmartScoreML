@@ -12,7 +12,7 @@ name: Nightly ledger and features
 # recorded yesterday's games. docs/ml-ledger-runbook.md.
 #
 # ACTIVE SWITCH: both jobs only run on the schedule when the repository
-# variable ML_PICKS_ACTIVE is 'true' (SmartScore's copy runs until cutover).
+# variable ML_PICKS_ACTIVE is 'true' (the on/off switch).
 # Manual runs are never gated.
 
 on:

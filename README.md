@@ -91,26 +91,10 @@ No prod key on a local machine is needed: the manual **Backtest** workflow
 backtest in Actions, compares them, and puts the result in the job summary.
 It only reads Storage.
 
-## Cutover
+## On/off switch
 
-SmartScore keeps running its own copy of this workflow until the switch, and
-stays as the fallback afterwards. The two must never both act (they share
-the ledger and the Picks `stat` column), so both copies check a repository
-variable, `ML_PICKS_ACTIVE`: this repo acts on the cron and kicks (both workflows) only when
-it is `true`, SmartScore unless it is `false`. SmartScore's `MLPicksKick`
-sends every kick to both repos. Manual runs are never gated.
-
-1. Upload the dumps once from a SmartScore checkout that still has
-   `data/dumps/`: `cp -r ../SmartScore/data/dumps data/ && make dumps-push`
-   (needs `SUPABASE_URL` + `SUPABASE_SERVICE_ROLE_KEY` in `.env`).
-2. Add the repo secrets the workflow reads: `SUPABASE_URL`,
-   `SUPABASE_SERVICE_ROLE_KEY`, `SUPABASE_API_KEY` and `ML_STORAGE_BUCKET`.
-3. Merge this repo's PR. With `ML_PICKS_ACTIVE` unset nothing runs on its own.
-4. Give SmartScore's dispatch token (`MLPICKS_DISPATCH_TOKEN`) access to
-   this repo too (Actions and Contents read & write), and merge SmartScore's
-   switch PR so the kick goes to both repos.
-5. Run this workflow once by hand with `dry: true` and check the job summary.
-6. Switch: set `ML_PICKS_ACTIVE=false` in SmartScore and `true` here. To roll
-   back, flip them the other way. No deploy either way.
-7. After a week or so of clean runs, delete `ml/`, `ml-picks.yml`,
-   `data/dumps/` and the backtrack Makefile targets from SmartScore.
+This repo has run the picks since the Dec 2026 cutover, and SmartScore's old
+copy is gone. The repository variable `ML_PICKS_ACTIVE` is the on/off switch:
+the scheduled nightly jobs and the kicked picks job only run while it is
+`true`. Manual runs are never gated. SmartScore's `MLPicksKick` sends every
+kick here.

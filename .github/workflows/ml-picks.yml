@@ -41,8 +41,8 @@ on:
         default: prod
 
 # ACTIVE SWITCH: kicks only act here when the repository variable
-# ML_PICKS_ACTIVE is 'true'; SmartScore's copy stands down when its own is
-# 'false'. Flipping the two variables is the switch and the rollback.
+# ML_PICKS_ACTIVE is 'true' (the on/off switch; SmartScore's old copy was
+# removed after the cutover).
 # Manual runs are never gated.
 
 permissions:
