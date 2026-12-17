@@ -126,10 +126,13 @@ owner-approved live-snapshot data flow documented in the bullets above.
 
 import argparse
 import datetime
+import gzip
 import io
 import json
 import os
+import sqlite3
 import sys
+import tempfile
 from pathlib import Path
 
 import boto3
@@ -752,6 +755,55 @@ def encode_frame(bundle, frame):
         else:
             x[col] = pd.to_numeric(values, errors="coerce")
     return x
+
+
+LINEUP_FALLBACK_COLUMNS = ("lineup_unit", "pp_unit")
+
+
+def last_actual_lineups(on_date):
+    """Each skater's line and PP unit from his latest game before ``on_date``
+    in the current season's ledger file (the actual lineups from shift
+    charts). Columns player_id, lineup_unit, pp_unit."""
+    season = ml_ledger.season_of(on_date)
+    payload = ml_ledger._storage().download(ml_ledger._key(season))
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / f"{season}.sqlite"
+        path.write_bytes(gzip.decompress(payload))
+        con = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+        try:
+            rows = pd.read_sql_query(
+                'SELECT "player_id", "date", "lineup_unit", "pp_unit" FROM "player_snapshots_backtrack" '
+                'WHERE "date" < ? AND "lineup_unit" IS NOT NULL ORDER BY "date"',
+                con,
+                params=(str(on_date),),
+            )
+        finally:
+            con.close()
+    rows["player_id"] = pd.to_numeric(rows["player_id"])
+    return rows.groupby("player_id").tail(1)[["player_id", *LINEUP_FALLBACK_COLUMNS]]
+
+
+def fill_missing_lineups(frame, last):
+    """Rows without a projected line (lineup_status not PROJECTED and no
+    lineup_unit) take the line and PP unit of the player's last actual game.
+
+    Training always saw the actual line, and a blank pp_unit there means
+    "not on the power play", so a blank projection would mark a PP1 player
+    down. A projected row keeps its projection, including a projected blank
+    PP unit. Returns (frame, rows filled)."""
+    if last is None or last.empty or "lineup_unit" not in frame.columns:
+        return frame, 0
+    status = frame.get("lineup_status", pd.Series(None, index=frame.index)).astype(str).str.upper()
+    missing = frame["lineup_unit"].isna() & status.ne("PROJECTED")
+    lookup = last.set_index("player_id")
+    ids = pd.to_numeric(frame["player_id"])
+    fill = missing & ids.isin(lookup.index)
+    for col in LINEUP_FALLBACK_COLUMNS:
+        if col not in frame.columns:
+            frame[col] = None
+        frame[col] = frame[col].astype(object)
+        frame.loc[fill, col] = ids[fill].map(lookup[col]).to_numpy()
+    return frame, int(fill.sum())
 
 
 def ensemble_scores(bundle, frame):
@@ -1391,6 +1443,17 @@ def run(event=None, context=None):
     if pool is not None:
         print(f"rank features: day mode, pool {int(pool.sum())} of {len(frame)} slate rows", flush=True)
     frame = ml_features.add_rank_features(frame, rank_mode, pool=pool)
+    if meta.get("lineup_mode") == "actual":
+        # Players with no projected line take their last actual game's line
+        # and PP unit (a failed read only skips the fallback).
+        try:
+            last = last_actual_lineups(on_date)
+        except Exception as exc:  # noqa: BLE001
+            print(f"lineup fallback skipped: ledger read failed ({type(exc).__name__}: {exc})", flush=True)
+            last = None
+        frame, filled = fill_missing_lineups(frame, last)
+        unfilled = int(frame["lineup_unit"].isna().sum()) if "lineup_unit" in frame.columns else len(frame)
+        print(f"lineup fallback: {filled} row(s) took their last game's line; {unfilled} still blank", flush=True)
     frame = frame[frame["date"].astype(str) == on_date].reset_index(drop=True)
     if not set(bundle["all_features"]).issubset(frame.columns):
         missing = [c for c in bundle["all_features"] if c not in frame.columns]

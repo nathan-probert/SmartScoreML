@@ -17,10 +17,12 @@ and the dry/published run paths.
 """
 
 import datetime
+import gzip
 import importlib.util
 import io
 import json
 import re
+import sqlite3
 import sys
 import types
 from pathlib import Path
@@ -1541,3 +1543,50 @@ def test_stat_update_patch_leaves_legacy_stat_untouched(env_vars, prediction_tab
     assert all("legacy_stat" not in payload for _i, payload, _p in picks.patches)
     # The row's legacy_stat survives untouched.
     assert [row["legacy_stat"] for row in picks.rows] == before_legacy == [0.31, 0.31, 0.31, 0.31]
+
+
+def test_fill_missing_lineups_uses_last_game_only_where_unprojected():
+    frame = pd.DataFrame(
+        {
+            "player_id": [1, 2, 3, 4],
+            "lineup_status": ["PROJECTED", "UNKNOWN", "UNKNOWN", "PROJECTED"],
+            "lineup_unit": ["F1", None, None, "F3"],
+            "pp_unit": ["PP1", None, None, None],
+        }
+    )
+    last = pd.DataFrame({"player_id": [1, 2, 4], "lineup_unit": ["F2", "F1", "F1"], "pp_unit": ["PP2", "PP1", "PP1"]})
+    out, filled = mod.fill_missing_lineups(frame.copy(), last)
+    assert filled == 1
+    # projected rows keep their projection (a projected blank PP unit stays blank)
+    assert out.loc[0, "lineup_unit"] == "F1" and out.loc[0, "pp_unit"] == "PP1"
+    assert out.loc[3, "lineup_unit"] == "F3" and pd.isna(out.loc[3, "pp_unit"])
+    # the unprojected player takes his last game's line and PP unit
+    assert out.loc[1, "lineup_unit"] == "F1" and out.loc[1, "pp_unit"] == "PP1"
+    # no earlier game: stays blank
+    assert pd.isna(out.loc[2, "lineup_unit"])
+    assert mod.fill_missing_lineups(frame.copy(), None)[1] == 0
+
+
+def test_last_actual_lineups_reads_the_latest_earlier_game(monkeypatch, tmp_path):
+    path = tmp_path / "s.sqlite"
+    con = sqlite3.connect(path)
+    con.execute(
+        "CREATE TABLE player_snapshots_backtrack (date TEXT, player_id INTEGER, lineup_unit TEXT, pp_unit TEXT)"
+    )
+    con.executemany(
+        "INSERT INTO player_snapshots_backtrack VALUES (?, ?, ?, ?)",
+        [
+            ("2026-12-10", 7, "F2", None),
+            ("2026-12-12", 7, "F1", "PP1"),
+            ("2026-12-17", 7, "F4", None),  # the slate date itself is never used
+            ("2026-12-12", 8, None, None),  # no line: skipped
+        ],
+    )
+    con.commit()
+    con.close()
+    payload = gzip.compress(path.read_bytes())
+    storage = MagicMock()
+    storage.download.return_value = payload
+    monkeypatch.setattr(mod.ml_ledger, "_storage", lambda: storage)
+    last = mod.last_actual_lineups("2026-12-17")
+    assert last.to_dict("records") == [{"player_id": 7, "lineup_unit": "F1", "pp_unit": "PP1"}]
