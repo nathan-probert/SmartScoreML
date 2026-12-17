@@ -84,7 +84,8 @@ USAGE
         [--refresh] [--split walkforward|kfold|seasons] [--test-seasons 20242025,20252026|all] \
         [--splits 5] [--test-start DATE] [--min-season YEAR] \
         [--train-subset challenge|all] [--model ensemble|hgb|lgbm|extratrees] [--lgbm-config a|b|c]
-        [--lineup none|actual] [--extra pp_toi,linemates,vacated] [--seed N]
+        [--lineup none|actual] [--extra pp_toi,linemates,vacated] [--rank-mode group|day|fabricated]
+        [--seed N]
         [--ranker none|lambdarank] [--model-file PATH]
 
 Defaults: walkforward over the last three challenge seasons, train-subset all.
@@ -103,7 +104,7 @@ import ml_data
 import ml_eval
 import ml_runs
 from ml_config import ENV
-from ml_features import FRAME_SOURCES, LINEUP_MODES, FeatureSet, feature_set, training_frame
+from ml_features import FRAME_SOURCES, LINEUP_MODES, RANK_MODES, FeatureSet, feature_set, training_frame
 from ml_models import LGBM_CONFIGS
 
 EXTRA_BLOCKS = ("pp_toi", "linemates", "vacated")
@@ -195,6 +196,13 @@ def main():
         "sqlite: the raw NHL store's player_games for clubs and the shot block (research only).",
     )
     parser.add_argument(
+        "--rank-mode",
+        choices=list(RANK_MODES),
+        default="group",
+        help="within-day rank features: group (default: within the real tims group, none before 2021-12), "
+        "day (within everyone playing that day) or fabricated (real groups, or Tims-like groups on days without).",
+    )
+    parser.add_argument(
         "--extra",
         type=lambda value: [part.strip() for part in value.split(",") if part.strip()],
         default=[],
@@ -212,7 +220,9 @@ def main():
     if args.source == "supabase":
         ml_data.use_ledger(args.ledger)
     players, teams, goalies = ml_data.load_frames(args.env, refresh=args.refresh)
-    frame = training_frame(players, teams, goalies, source=args.source, starters=ml_data.load_starters())
+    frame = training_frame(
+        players, teams, goalies, source=args.source, starters=ml_data.load_starters(), rank_mode=args.rank_mode
+    )
     unknown = sorted(set(args.extra) - set(EXTRA_BLOCKS) - {"none"})
     if unknown:
         parser.error(f"unknown --extra block(s): {unknown}; choose from {list(EXTRA_BLOCKS)}")
