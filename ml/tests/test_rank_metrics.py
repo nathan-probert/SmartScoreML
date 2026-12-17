@@ -90,8 +90,9 @@ def test_paired_bootstrap_finds_a_real_gap_and_not_a_fake_one():
     noise = ml_eval.date_table(rows, "noise")
     gap = ml_eval.paired_bootstrap(good, noise, samples=300)
     assert gap["group_auc"]["lo"] > 0
+    assert gap["pick_acc"]["p_better"] > 0.95
     same = ml_eval.paired_bootstrap(good, good, samples=50)
-    assert same["group_auc"] == {"diff": 0.0, "lo": 0.0, "hi": 0.0}
+    assert same["pick_acc"] == {"diff": 0.0, "lo": 0.0, "hi": 0.0, "p_better": 0.0}
 
 
 def test_paired_bootstrap_needs_shared_dates():
@@ -122,6 +123,8 @@ def test_compare_runs_pairs_only_shared_rows(tmp_path):
     assert result["dates"] == rows["date"].nunique() - 1
     assert result["rows"] == len(candidate)
     assert result["diff"]["group_auc"]["lo"] > 0
+    assert result["diff"]["pick_acc"]["p_better"] >= compare_runs.ADOPT_P_BETTER
+    assert result["diff"]["logloss"]["p_better"] > 0.5  # lower log loss counts as better
     assert "logloss" in result["diff"]
 
 
