@@ -1744,6 +1744,32 @@ Health check: PROJECTED dates accumulating forward under this heading; 0 new
 dates on successive game days means the sources stopped (article moved hosts
 or slug changed) and the collector refuses to write by design.
 
+### V17 — Dec 2026 feature round (Backtest workflow, pick accuracy decides)
+
+Setup: walk-forward `--test-seasons all` over 2021-22..2025-26 (3,159
+Tims picks), `--lineup actual`, actual starting goalies, deployed pick rule.
+Adopt only if #1-pick accuracy rises with paired date bootstrap
+P(better) >= 0.90 (`compare_runs.py`). Base: deployed 29.66% vs hgpg 28.05%
+(+1.61, P=0.98).
+
+- pp_toi (PP/EV TOI from shift charts, run 49969368704): 29.19% (-0.47,
+  P=0.16). Rejected.
+- linemates (run 49972570227): 29.28% (-0.38, P=0.22). Rejected; LGBM alone
+  30.23%.
+- vacated usage (run 49975738175): 29.19% (-0.47, P=0.12). Rejected.
+- Pattern: these blocks help LGBM alone but not the 3-model mean.
+- rank_* were blank before 2021-12-09 and on every non-Tims row (only
+  94,961 of 635,223 rows had them). `--rank-mode day` (percentile among
+  everyone playing that date, run 49983591957): 30.64% (+0.98, P=0.96)
+  -> **adopted**; vs hgpg +2.6 (P=1.00). `--rank-mode fabricated` (hgpg tiers
+  as groups, run 49983608290): 29.82% (+0.16, P=0.61), rejected; hgpg tiers
+  match real groups only 25%. One pass out of five candidates, so expect
+  some regression toward the mean live.
+- Day mode is the default for model.py and train_export.py; the artifact
+  stores `rank_mode` and run_daily_picks ranks among skaters expected to play
+  (`live_rank_pool`: not INJURED, on a projected line unless the club has
+  none), the population training ranks among.
+
 ### Legacy experiment code — deleted in chore/clean-tree
 
 Every rejected arm above was reproducible from a script this cleanup

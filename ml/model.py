@@ -198,9 +198,10 @@ def main():
     parser.add_argument(
         "--rank-mode",
         choices=list(RANK_MODES),
-        default="group",
-        help="within-day rank features: group (default: within the real tims group, none before 2021-12), "
-        "day (within everyone playing that day) or fabricated (real groups, or Tims-like groups on days without).",
+        default="day",
+        help="within-day rank features: day (default, adopted 2026-12-17: within everyone playing that day), "
+        "group (within the real tims group, none before 2021-12) or fabricated (real groups, or Tims-like "
+        "groups on days without).",
     )
     parser.add_argument(
         "--extra",

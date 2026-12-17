@@ -279,7 +279,7 @@ def test_mcnemar_counts_disagreeing_slots():
 
 
 def _gate_args(**overrides):
-    base = dict(lineup="none", lgbm_config="a", min_gain=0.0)
+    base = dict(lineup="none", lgbm_config="a", rank_mode="group", min_gain=0.0)
     return SimpleNamespace(**{**base, **overrides})
 
 
@@ -297,7 +297,7 @@ def test_promotion_check_blocks_a_config_change_that_loses(frame, monkeypatch):
     deployed = {"artifact": "a.joblib", "lineup": "none", "lgbm_config": "a"}
     calls = []
 
-    def fake(frame, lineup, lgbm_config):
+    def fake(frame, lineup, lgbm_config, rank_mode):
         calls.append(lineup)
         return worse if lineup == "actual" else better
 
@@ -305,8 +305,29 @@ def test_promotion_check_blocks_a_config_change_that_loses(frame, monkeypatch):
     result = train_export.promotion_check(frame, _gate_args(lineup="actual"), deployed)
     assert calls == ["actual", "none"]
     assert not result["passed"] and result["gain_pp"] < 0
-    monkeypatch.setattr(train_export, "walkforward_picks", lambda f, lineup, c: better if lineup == "actual" else worse)
+    monkeypatch.setattr(
+        train_export, "walkforward_picks", lambda f, lineup, c, r: better if lineup == "actual" else worse
+    )
     assert train_export.promotion_check(frame, _gate_args(lineup="actual"), deployed)["passed"]
+
+
+def test_promotion_check_treats_a_rank_mode_change_as_a_config_change(frame, monkeypatch):
+    keys = {"date": ["d1", "d1", "d2"], "tims": [1, 2, 1]}
+    better = pd.DataFrame({**keys, "scored": [1, 1, 0]})
+    worse = pd.DataFrame({**keys, "scored": [1, 0, 0]})
+    # an artifact from before rank modes carries no rank_mode: it ranked within groups
+    deployed = {"artifact": "a.joblib", "lineup": "none", "lgbm_config": "a"}
+    calls = []
+
+    def fake(frame, lineup, lgbm_config, rank_mode):
+        calls.append(rank_mode)
+        return better if rank_mode == "day" else worse
+
+    monkeypatch.setattr(train_export, "walkforward_picks", fake)
+    result = train_export.promotion_check(frame, _gate_args(rank_mode="day"), deployed)
+    assert calls == ["day", "group"]
+    assert result["passed"] and result["gain_pp"] > 0
+    assert result["candidate"]["rank_mode"] == "day"
 
 
 def test_deploy_refuses_a_candidate_that_did_not_pass(monkeypatch, tmp_path):
