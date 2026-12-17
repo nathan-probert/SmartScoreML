@@ -18,7 +18,7 @@ import numpy as np
 import pandas as pd
 from sklearn.metrics import roc_auc_score
 
-from ml_features import DEFAULT_FEATURES
+from ml_features import DEFAULT_FEATURES, FeatureSet
 from ml_models import ENSEMBLE_MEMBERS, ensemble_rank, fit_member, mean_probability
 
 CHALLENGE_GROUPS = (1, 2, 3)
@@ -196,6 +196,21 @@ def fold_plan(frame, args):
     return out
 
 
+def usable_features(features, train, label=""):
+    """``features`` minus numeric columns with no value in ``train``.
+
+    A column that is entirely missing in a fold's training rows (a feature
+    whose data only starts in a later season) carries no information there,
+    and HistGradientBoosting cannot even bin it. It is left out of that
+    fold's models, loudly, so the gap is visible; every arm of a comparison
+    drops the same columns."""
+    empty = [col for col in features.numeric if col in train and train[col].notna().sum() == 0]
+    if not empty:
+        return features
+    print(f"  fold {label}: WARNING no training values for {empty}; left out of this fold", flush=True)
+    return FeatureSet(tuple(c for c in features.numeric if c not in empty), features.categorical)
+
+
 def run_folds(frame, args, features=DEFAULT_FEATURES):
     """Train + simulate each fold; collect per-method pick tables and stats.
 
@@ -215,11 +230,14 @@ def run_folds(frame, args, features=DEFAULT_FEATURES):
     out_rows = []
     aucs = []
 
+    fold_features = features
+
     def fit_predict(name, train, test):
-        member = fit_member(name, train, features, lgbm_config=args.lgbm_config)
+        member = fit_member(name, train, fold_features, lgbm_config=args.lgbm_config)
         return member.predict(test)
 
     for number, (label, train, test_dates) in enumerate(fold_plan(frame, args), start=1):
+        fold_features = usable_features(features, train, label)
         test_all = frame[frame["date"].isin(test_dates)]
         # Sim rows: challenge rows on the held-out dates.
         test = test_all[test_all["tims"].isin(CHALLENGE_GROUPS) & test_all["scored"].notna()].copy()
