@@ -140,3 +140,14 @@ def test_walkforward_all_scores_every_challenge_season():
     args = type("A", (), {"split": "walkforward", "test_seasons": ["all"], "train_subset": "all"})()
     plan = ml_eval.fold_plan(frame, args)
     assert [label for label, _, _ in plan] == ["20212022", "20222023", "20232024", "20242025"]
+
+
+def test_usable_features_drops_columns_empty_in_training(capsys):
+    from ml_features import FeatureSet  # noqa: PLC0415
+
+    features = FeatureSet(("a", "b"), ("c",))
+    train = pd.DataFrame({"a": [1.0, 2.0], "b": [np.nan, np.nan], "c": ["x", "y"]})
+    kept = ml_eval.usable_features(features, train, "20212022")
+    assert kept.numeric == ("a",) and kept.categorical == ("c",)
+    assert "no training values for ['b']" in capsys.readouterr().out
+    assert ml_eval.usable_features(features, train.assign(b=1.0)) is features

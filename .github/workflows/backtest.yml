@@ -57,6 +57,7 @@ jobs:
         env:
           BASE_ARGS: ${{ inputs.base_args }}
         run: |
+          set -o pipefail
           read -ra ARGS <<< "${BASE_ARGS}"
           uv run --with lightgbm==4.7.0 python ml/model.py "${ARGS[@]}" --note base | tee base.log
           ls -d data/runs/*_backtest | tail -1 > base_run.txt
@@ -65,6 +66,7 @@ jobs:
         env:
           CANDIDATE_ARGS: ${{ inputs.candidate_args }}
         run: |
+          set -o pipefail
           read -ra ARGS <<< "${CANDIDATE_ARGS}"
           uv run --with lightgbm==4.7.0 python ml/model.py "${ARGS[@]}" --note candidate | tee candidate.log
           ls -d data/runs/*_backtest* | sort | tail -1 > candidate_run.txt
@@ -73,6 +75,7 @@ jobs:
         env:
           METHOD: ${{ inputs.compare_method }}
         run: |
+          set -o pipefail
           uv run python ml/compare_runs.py "$(cat candidate_run.txt)" "$(cat base_run.txt)" --method "${METHOD}" | tee compare.log
       - name: Job summary
         if: always()
