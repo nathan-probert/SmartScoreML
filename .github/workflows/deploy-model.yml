@@ -1,0 +1,61 @@
+# Put a reviewed candidate live: downloads the trained-model artifact of one
+# "Train model" run and runs ml/deploy_artifact.py on it, which refuses a
+# candidate that failed (or skipped) its promotion check unless force is set.
+# This WRITES prod (the artifact prefix the daily picks read), so only the
+# owner dispatches it, after reviewing the training run.
+name: Deploy model
+
+on:
+  workflow_dispatch:
+    inputs:
+      train_run_id:
+        description: 'Run id of the "Train model" run whose candidate goes live'
+        required: true
+      force:
+        description: 'Deploy even if the promotion check did not pass'
+        type: boolean
+        required: false
+        default: false
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: ml-deploy
+  cancel-in-progress: false
+
+env:
+  ENV: prod
+  SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+  SUPABASE_API_KEY: ${{ secrets.SUPABASE_API_KEY }}
+  SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
+  ML_STORAGE_BUCKET: ${{ secrets.ML_STORAGE_BUCKET || 'ml-artifacts' }}
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v6
+      - uses: ./.github/actions/setup
+      - uses: actions/download-artifact@v4
+        with:
+          name: trained-model
+          path: data
+          run-id: ${{ inputs.train_run_id }}
+          github-token: ${{ github.token }}
+      - name: Deploy
+        env:
+          FORCE: ${{ inputs.force }}
+        run: |
+          set -o pipefail
+          artifacts=(data/ml/artifact_*.joblib)
+          if [ "${#artifacts[@]}" -ne 1 ] || [ ! -f "${artifacts[0]}" ]; then
+            echo "expected exactly one candidate artifact, found: ${artifacts[*]}" >&2
+            exit 1
+          fi
+          extra=()
+          if [ "${FORCE}" = true ]; then extra+=(--force); fi
+          uv run --with lightgbm==4.7.0 python ml/deploy_artifact.py "${artifacts[0]}" "${extra[@]}" | tee deploy.log
+          { echo '### deploy'; echo '```'; cat deploy.log; echo '```'; } >> "$GITHUB_STEP_SUMMARY"

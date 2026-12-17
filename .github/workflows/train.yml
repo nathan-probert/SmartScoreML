@@ -1,0 +1,72 @@
+# Manual training: run train_export.py on the ledger in Actions, so no prod
+# key is needed on a local machine. Read-only: it pulls the ledger from
+# Storage, reads the deployed artifact's config for the promotion check, and
+# NEVER uploads the model. The candidate .joblib and its run folder are
+# uploaded as a workflow artifact; putting it live is the separate
+# "Deploy model" workflow, dispatched by the owner after review.
+name: Train model
+
+on:
+  workflow_dispatch:
+    inputs:
+      train_args:
+        description: 'train_export.py arguments'
+        required: false
+        default: '--lineup actual --rank-mode day'
+      note:
+        description: 'Short note for the run index'
+        required: false
+        default: ''
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ml-backtest
+  cancel-in-progress: false
+
+env:
+  ENV: prod
+  SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+  SUPABASE_API_KEY: ${{ secrets.SUPABASE_API_KEY }}
+  SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
+  ML_STORAGE_BUCKET: ${{ secrets.ML_STORAGE_BUCKET || 'ml-artifacts' }}
+  OMP_NUM_THREADS: '4'
+  LGBM_N_JOBS: '4'
+
+jobs:
+  train:
+    runs-on: ubuntu-latest
+    timeout-minutes: 340
+    steps:
+      - uses: actions/checkout@v6
+      - uses: ./.github/actions/setup
+      - name: Train (never uploads)
+        env:
+          TRAIN_ARGS: ${{ inputs.train_args }}
+          NOTE: ${{ inputs.note }}
+        run: |
+          set -o pipefail
+          read -ra ARGS <<< "${TRAIN_ARGS}"
+          uv run --with lightgbm==4.7.0 python ml/train_export.py "${ARGS[@]}" --note "${NOTE}" | tee train.log
+      - name: Job summary
+        if: always()
+        run: |
+          if [ -f train.log ]; then
+            {
+              echo '### train'
+              echo '```'
+              grep -E 'training rows|promotion check|CANDIDATE|artifact:|calibration' train.log || tail -40 train.log
+              echo '```'
+              echo 'Deploy after review: Actions -> Deploy model, with this run id.'
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: trained-model
+          path: |
+            data/ml/artifact_*.joblib
+            data/runs/
+          retention-days: 30
+          if-no-files-found: ignore
