@@ -149,6 +149,7 @@ _here = Path(__file__).resolve()
 _root = _here.parents[1]
 sys.path.insert(0, str(_here.parent))
 sys.path.insert(1, str(_here.parent))
+import live_accuracy  # noqa: E402  (same directory: the live Pick-Results record)
 import ml_eval  # noqa: E402  (same directory: the shared pick rule)
 import ml_features  # noqa: E402  (same directory: the shared feature math)
 import ml_ledger  # noqa: E402  (same directory: the per-season ledger files + the shared season rule)
@@ -1499,6 +1500,12 @@ def run(event=None, context=None):
             write_historic_picks_if_missing(picks, on_date, ENV)
         except Exception as exc:  # noqa: BLE001
             print(f"WARNING: Historic-Picks write failed: {exc}", flush=True)
+        # The live accuracy record: the model's #1 per group plus what hgpg
+        # and gpg would have picked from this same slate, frozen at the lock.
+        try:
+            live_accuracy.record_lock(sim, picks, on_date, ENV, artifact=key, client=SUPABASE_ADMIN_CLIENT)
+        except Exception as exc:  # noqa: BLE001
+            print(f"WARNING: Pick-Results write failed: {exc}", flush=True)
     mean_max_prob = round(float(pd.to_numeric(picks["prob"], errors="coerce").mean()), 4) if len(picks) else None
     stat_payload = {}
     if stat_result is not None:
