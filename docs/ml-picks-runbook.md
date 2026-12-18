@@ -678,6 +678,32 @@ workflow passes as `--final`. Only a final run writes today's top 3 into
 Earlier runs only stat-fill `Picks-{ENV}` for the site. To write history by
 hand, dispatch the workflow with `final` checked.
 
+### 9.0a Live accuracy (Pick-Results)
+
+The same final run records the day's #1 pick per Tims group in
+`Pick-Results-{ENV}` (table created by SmartScore's migrations): the model's
+pick (the Historic-Picks player) and what `hgpg` and `gpg` would have picked
+from the same slate with the same injury rule, one row per
+(date, tims, method), first write wins. Freezing the baselines at the lock
+keeps later snapshot refreshes (which can carry stats from games that ended
+that day) out of the comparison.
+
+After the picks pass, every run's "Grade live picks and report accuracy" step
+(`ml/live_accuracy.py`, never fails the run):
+
+1. rebuilds any date since 2026-12-17 that Historic-Picks has and
+   Pick-Results lacks, from Historic-Picks + Player-Snapshots
+   (`source = 'backfill'`);
+2. fills `scored` on past rows from `Player-Snapshots-prod` (SmartScore's
+   first run of the day marks it; postponed games stay null);
+3. appends a report to the run summary: pooled and per-group #1-pick
+   accuracy for model, hgpg and gpg (since tracking began, this season, last
+   30 days), the gap to the backtest's 30.1% with the live 95% interval, and
+   the model's wins/losses against each baseline on group-days where they
+   picked different players (sign test).
+
+Report only, no writes: `uv run python ml/live_accuracy.py --env prod --no-write`.
+
 ### 9.1 The new chain (Per-game kick)
 
 * **Chain:** per-game `TriggerStateMachineAt_*-{ENV}` rule (created by

@@ -3,8 +3,10 @@ name: ML Daily Picks
 # Scores today's slate and writes the ML stat onto the site's own Picks-{ENV}
 # rows (stat_update only: no wipe, no insert), plus today's top 3 into
 # Historic-Picks-{ENV} on the day's final run (kicks after SmartScore's
-# lineup watcher locks the picks carry final=true). ml/run_daily_picks.py,
-# docs/ml-picks-runbook.md.
+# lineup watcher locks the picks carry final=true). That run also records
+# the model's, hgpg's and gpg's #1 per group in Pick-Results-{ENV}; every run
+# then grades past days and reports live accuracy (ml/live_accuracy.py).
+# ml/run_daily_picks.py, docs/ml-picks-runbook.md.
 #
 # Two jobs:
 #   features - one cheap read of ML-Daily-Features-prod; when the slate date
@@ -185,3 +187,20 @@ jobs:
           fi
           echo "Trigger context: ${{ github.event_name }} (date:'${DISPATCH_DATE}' dry:'${DISPATCH_DRY}' final:'${DISPATCH_FINAL}')"
           uv run --with lightgbm==4.7.0 python ml/run_daily_picks.py ${ARGS}
+
+      # Live accuracy: rebuild any locked day missing from Pick-Results,
+      # grade past days from Player-Snapshots, and append the per-group
+      # model vs hgpg vs gpg report to this run's summary. Never fails the
+      # run; ml/live_accuracy.py.
+      - name: Grade live picks and report accuracy
+        if: always() && steps.picks_env.outputs.picks_env != ''
+        continue-on-error: true
+        env:
+          ENV: ${{ steps.picks_env.outputs.picks_env }}
+          DISPATCH_DRY: ${{ inputs.dry || github.event.client_payload.dry }}
+        run: |
+          ARGS="--env ${ENV}"
+          if [ "${DISPATCH_DRY}" == "true" ]; then
+            ARGS="${ARGS} --no-write"
+          fi
+          uv run --with lightgbm==4.7.0 python ml/live_accuracy.py ${ARGS}
