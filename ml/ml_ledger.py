@@ -12,7 +12,8 @@ ledger lives in the bucket as ONE SQLITE FILE PER SEASON, gzip-compressed:
 
 * historical season files are WRITE-ONCE: a season's rows only change if
   someone backfills history, which the offline top-up tools own;
-* the nightly job (ml-picks.yml's `nightly` job) downloads every file,
+* the daily ledger job (ml-picks.yml's `features` job) downloads the files
+  its cache lacks (LEDGER_CACHE_DIR),
   materializes them into one working database (the career-long features -
   ewm_*/career_* - span all seasons), backfills yesterday's games into it,
   computes the next slate's feature rows, publishes them to the small
@@ -68,6 +69,14 @@ _insert_sql = ml_history_store._insert_sql
 LEDGER_PREFIX = os.environ.get("ML_LEDGER_PREFIX", "ml/ledger").strip("/")
 LEDGER_BUCKET = os.environ.get("ML_STORAGE_BUCKET", "ml-artifacts")
 LEDGER_WORK_DIR = _root / "data" / "ledger"
+# Local copies of the downloaded .sqlite.gz files. pull() skips a season whose
+# cached copy has the bucket's byte size (gzip is deterministic, so equal size
+# means unchanged), and push() refreshes the copy of every file it uploads.
+# ml-picks.yml keeps this folder in the Actions cache, so a daily rebuild
+# downloads only the current season instead of the whole ~75 MB ledger:
+# re-downloading it on every kick is what used up the free plan's cached
+# egress in Dec 2026.
+LEDGER_CACHE_DIR = Path(os.environ.get("ML_LEDGER_CACHE_DIR") or (LEDGER_WORK_DIR / "cache"))
 
 # The four tables the ledger carries, in copy order (markers last so a
 # re-run's idempotent upserts land after the rows they describe).
@@ -215,7 +224,26 @@ def upload_season(season, sqlite_path):
     _storage().upload(_key(season), payload, {"upsert": "true", "content-type": "application/gzip"})
     size = len(payload)
     gz.unlink(missing_ok=True)
+    _cache_put(season, payload)
     return size
+
+
+def _cache_path(season):
+    return LEDGER_CACHE_DIR / f"{season}.sqlite.gz"
+
+
+def _cache_put(season, payload):
+    LEDGER_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    _cache_path(season).write_bytes(payload)
+
+
+def _cached(season, size):
+    """The cached gz bytes for ``season`` when they match the bucket's
+    ``size``, else None."""
+    path = _cache_path(season)
+    if size and path.exists() and path.stat().st_size == size:
+        return path.read_bytes()
+    return None
 
 
 def remote_sizes():
@@ -250,27 +278,32 @@ def push(working_db=None):
 
 
 def pull(work_dir=None):
-    """Download every season file and materialize the working database.
+    """Materialize the working database from every season file, downloading
+    only the files the local cache lacks or holds at a different size.
     Returns the working db path."""
     work_dir = Path(work_dir or LEDGER_WORK_DIR)
     work_dir.mkdir(parents=True, exist_ok=True)
-    listing = _storage().list(LEDGER_PREFIX)
-    seasons = sorted(
-        (entry.get("name") or "").removesuffix(".sqlite.gz")
-        for entry in listing
-        if str(entry.get("name", "")).endswith(".sqlite.gz")
-    )
+    sizes = remote_sizes()
+    seasons = sorted(sizes)
     if not seasons:
         raise RuntimeError(
             f"no ledger files under {LEDGER_BUCKET}/{LEDGER_PREFIX}/ - seed first: uv run python ml/ml_ledger.py seed"
         )
     parts = {}
+    downloaded = 0
     for season in seasons:
-        payload = _storage().download(_key(season))
+        payload = _cached(season, sizes[season])
+        source = "cached"
+        if payload is None:
+            payload = _storage().download(_key(season))
+            _cache_put(season, payload)
+            downloaded += len(payload)
+            source = "downloaded"
         sqlite_path = work_dir / f"{season}.sqlite"
         sqlite_path.write_bytes(gzip.decompress(payload))
         parts[season] = sqlite_path
-        print(f"  {season}: {(len(payload)) / 1e6:.1f} MB gz", flush=True)
+        print(f"  {season}: {(len(payload)) / 1e6:.1f} MB gz ({source})", flush=True)
+    print(f"ledger pull: downloaded {downloaded / 1e6:.1f} MB", flush=True)
     return materialize(parts, work_dir / "working.sqlite")
 
 
