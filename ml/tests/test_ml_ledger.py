@@ -92,6 +92,74 @@ def test_split_materialize_roundtrip(tmp_path):
     assert counts["team_stats_backtrack"] == 2
 
 
+class _FakeBucket:
+    """In-memory stand-in for the Storage bucket: list/download/upload."""
+
+    def __init__(self, files):
+        self.files = dict(files)
+        self.downloads = []
+
+    def list(self, prefix):
+        return [
+            {"name": key.rsplit("/", 1)[1], "metadata": {"size": len(data)}}
+            for key, data in self.files.items()
+            if key.startswith(prefix + "/")
+        ]
+
+    def download(self, key):
+        self.downloads.append(key)
+        return self.files[key]
+
+    def upload(self, key, payload, options=None):
+        self.files[key] = payload
+
+
+@pytest.mark.usefixtures("store")
+def test_pull_downloads_only_seasons_missing_from_the_cache(tmp_path, monkeypatch):
+    mls.upsert_rows(
+        PLAYER_TABLE,
+        [
+            {"date": "2024-11-01", "player_id": 1, "name": "A", "game_shots": 2},
+            {"date": "2025-11-01", "player_id": 1, "name": "A", "game_shots": 3},
+        ],
+    )
+    parts = ml.split_seasons(os.environ["ML_HISTORY_DB"], tmp_path / "split")
+    bucket = _FakeBucket({ml._key(season): ml._gzipped(path).read_bytes() for season, path in parts.items()})
+    monkeypatch.setattr(ml, "_storage", lambda: bucket)
+    monkeypatch.setattr(ml, "LEDGER_CACHE_DIR", tmp_path / "cache")
+
+    ml.pull(tmp_path / "work1")
+    assert sorted(bucket.downloads) == [ml._key("20242025"), ml._key("20252026")]
+
+    bucket.downloads.clear()
+    ml.pull(tmp_path / "work2")
+    assert bucket.downloads == []  # everything served from the cache
+
+    # A changed current season (different size) is the only download.
+    mls.upsert_rows(PLAYER_TABLE, [{"date": "2025-11-02", "player_id": 2, "name": "B", "game_shots": 1}])
+    parts = ml.split_seasons(os.environ["ML_HISTORY_DB"], tmp_path / "split2")
+    bucket.files[ml._key("20252026")] = ml._gzipped(parts["20252026"]).read_bytes()
+    working = ml.pull(tmp_path / "work3")
+    assert bucket.downloads == [ml._key("20252026")]
+    con = sqlite3.connect(working)
+    assert con.execute('SELECT COUNT(*) FROM "player_snapshots_backtrack"').fetchone()[0] == 3
+    con.close()
+
+
+@pytest.mark.usefixtures("store")
+def test_push_refreshes_the_cache_so_the_next_pull_downloads_nothing(tmp_path, monkeypatch):
+    mls.upsert_rows(PLAYER_TABLE, [{"date": "2025-11-01", "player_id": 1, "name": "A", "game_shots": 3}])
+    bucket = _FakeBucket({})
+    monkeypatch.setattr(ml, "_storage", lambda: bucket)
+    monkeypatch.setattr(ml, "LEDGER_CACHE_DIR", tmp_path / "cache")
+    monkeypatch.setattr(ml, "LEDGER_WORK_DIR", tmp_path / "ledger")
+
+    pushed = ml.push(os.environ["ML_HISTORY_DB"])
+    assert pushed["20252026"][0] == "uploaded"
+    ml.pull(tmp_path / "work")
+    assert bucket.downloads == []
+
+
 @pytest.mark.usefixtures("store")
 def test_goalie_box_score_columns_survive_split_and_materialize(tmp_path):
     row = {"date": "2026-11-01", "game_id": 2026020100, "player_id": 30, "team_abbrev": "MTL", "started": 1}

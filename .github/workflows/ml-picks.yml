@@ -92,12 +92,15 @@ jobs:
           fi
           # A failed read runs the pass anyway (fail-safe): it is idempotent,
           # and blocking picks on an API blip would be worse.
+          # The read must use the service role key: ML-Daily-Features-prod has
+          # RLS on and no public policy, so the anon key always got [] and
+          # every kick rebuilt the whole ledger (the Dec 2026 egress overrun).
           ROWS=""
           for _ in 1 2 3; do
             ROWS=$(curl -sf --max-time 20 \
               "${SUPABASE_URL}/rest/v1/ML-Daily-Features-prod?select=date&date=eq.${DATE}&limit=1" \
-              -H "apikey: ${SUPABASE_API_KEY}" \
-              -H "Authorization: Bearer ${SUPABASE_API_KEY}") && break
+              -H "apikey: ${SUPABASE_SERVICE_ROLE_KEY}" \
+              -H "Authorization: Bearer ${SUPABASE_SERVICE_ROLE_KEY}") && break
             sleep 5
           done
           if [ -n "$ROWS" ] && [ "$ROWS" != "[]" ]; then
@@ -115,6 +118,16 @@ jobs:
         if: steps.gate.outputs.publish == 'true'
       - uses: ./.github/actions/setup
         if: steps.gate.outputs.publish == 'true'
+      # Season files the last rebuild downloaded (ml_ledger.LEDGER_CACHE_DIR).
+      # Past seasons never change, so with this cache a rebuild downloads
+      # only the current season's file from Storage.
+      - uses: actions/cache@v4
+        if: steps.gate.outputs.publish == 'true'
+        with:
+          path: data/ledger/cache
+          key: ledger-${{ github.run_id }}
+          restore-keys: |
+            ledger-
 
       - name: Copy yesterday's games into the ledger
         if: steps.gate.outputs.publish == 'true'
